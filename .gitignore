@@ -151,3 +151,5 @@ $RECYCLE.BIN/
 
 # Optional local probes and transient files created during testing
 **/.changed-only-probe.tmp
+# Added by code-review-graph
+.code-review-graph/
