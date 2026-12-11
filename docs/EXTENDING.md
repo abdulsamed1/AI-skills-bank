@@ -1,95 +1,100 @@
 # Extending Classification Domains & Rules
 
-This guide explains how to add new classification keywords, modify sub-hub logic, and configure new routing directories in **skills-bank**.
+This guide explains how to extend the deterministic hub/sub-hub registry and keyword rules. The implementation lives in `src/components/aggregator/rules.rs`.
+
+> **Important:** A classification change is not complete when it compiles. The registry, canonicalization, fallback behavior, tests, and generated routing artifacts must remain consistent. Review the current implementation before copying an example because the examples below are patterns, not ready-made production rules.
 
 ---
 
-## 🛠️ How to Add Keywords to an Existing Sub-Hub
+## 1. Modify keywords in an existing sub-hub
 
-All keyword classifications are configured statically in `src/components/aggregator/rules.rs`.
+Find the relevant entry in `SUB_HUB_DEFINITIONS`. Each `SubHubRule` has three fields:
 
-### Step 1: Locate the Hub and Sub-Hub Definition
-Open `src/components/aggregator/rules.rs` and find `SUB_HUB_DEFINITIONS`.
-Identify the insertion point under the respective Hub (e.g. `code-quality`, `frontend`, `server-side`, or `business`).
+- **`keywords`** — positive terms considered by the rule scorer.
+- **`anchor_keywords`** — stronger signals used to establish alignment.
+- **`negative_keywords`** — terms that reduce a candidate's score and can prevent a weak match.
 
-### Step 2: Update the `SubHubRule` Struct
-Each sub-hub configuration contains three vectors:
-- **`keywords`**: Terms that add points to the candidate score.
-- **`anchor_keywords`**: High-weight terms that indicate strong alignment with the sub-hub.
-- **`negative_keywords`**: Terms that block/invalidate matches (to avoid false positives).
+For example, to add a database technology to the existing `databases` rule, add the term to `keywords` only if it is a useful positive signal. Add it to `anchor_keywords` only if its presence should strongly indicate the sub-hub. Review negative keywords and neighboring sub-hubs to avoid creating overlap.
 
-Example: Adding a new database tool keyword (e.g. `edgedb`):
-```rust
-be_sub.insert(
-    "databases",
-    SubHubRule {
-        keywords: vec![
-            "sql", "postgres", "mysql", "sqlite", "edgedb", // <-- Added here
-            // ...
-        ],
-        anchor_keywords: vec![
-            "sql", "postgres", "database",
-        ],
-        negative_keywords: vec![
-            "frontend", "ui", "css",
-        ],
-    },
-);
-```
+Do not assume that adding a keyword guarantees a route. The rule scorer also considers anchors, negative matches, candidate ranking, and conflict resolution. See [CLASSIFICATION.md](./CLASSIFICATION.md) for the current scoring behavior.
 
 ---
 
-## ⚙️ Adding a New Sub-Hub
+## 2. Add a sub-hub to an existing hub
 
-To add a completely new sub-hub (for example, `data-science` under the `server-side` hub):
+Use this sequence:
 
-### Step 1: Declare the Sub-Hub Keywords
-In `src/components/aggregator/rules.rs` under `SUB_HUB_DEFINITIONS`:
+1. **Choose a canonical ID.** Use a stable, lowercase, hyphenated name consistent with existing sub-hub IDs.
+2. **Add its rule.** Insert a `SubHubRule` entry into the appropriate hub map inside `SUB_HUB_DEFINITIONS`.
+3. **Review aliases.** If incoming metadata or LLM output may use alternate names, add only deliberate aliases to `CANONICAL_SUBHUB_ALIASES`. Each alias maps to a canonical hub and sub-hub. Do not add aliases merely as speculative synonyms.
+4. **Review fallback behavior.** Check `default_subhub_for_hub()`. If the new sub-hub should become the default, update the relevant mapping deliberately; otherwise retain the existing default.
+5. **Review downstream assumptions.** Search for hard-coded sub-hub lists, exclusions, conflict rules, output generation, and tests that may need to know about the new ID.
+6. **Add or update tests.** Cover the intended positive match, at least one likely false-positive/negative case, canonicalization if aliases were added, and fallback behavior where applicable.
+7. **Build and test.** Run the verification commands below.
+8. **Regenerate output.** Run the normal aggregation workflow against an appropriate local fixture or configured source set, then inspect the generated hub/sub-hub router and routing files. Do not treat a successful compile as proof that generated routing is correct.
+
+Example shape (illustrative; choose terms based on the actual domain):
+
 ```rust
 be_sub.insert(
     "data-science",
     SubHubRule {
-        keywords: vec!["pandas", "numpy", "pytorch", "tensorflow", "jupyter", "scikit-learn"],
-        anchor_keywords: vec!["data-science", "machine-learning", "pytorch"],
-        negative_keywords: vec!["frontend", "ui", "seo"],
+        keywords: vec!["pandas", "numpy", "jupyter"],
+        anchor_keywords: vec!["data-science", "pandas"],
+        negative_keywords: vec!["frontend", "seo"],
     },
 );
 ```
 
-### Step 2: Add Aliases (Optional)
-If downstream tools might use variant tags for this sub-hub, map them in `CANONICAL_SUBHUB_ALIASES` in `rules.rs`:
+The example only shows the rule structure. The containing hub map must also be registered in `SUB_HUB_DEFINITIONS` as the implementation currently does for each hub.
+
+---
+
+## 3. Add aliases
+
+Aliases are declared in `CANONICAL_SUBHUB_ALIASES` in `rules.rs`. Each tuple has this shape:
+
 ```rust
-static CANONICAL_SUBHUB_ALIASES: &[(&str, &str, &str)] = &[
-    // ...
-    ("ml", "server-side", "data-science"),
-    ("deep-learning", "server-side", "data-science"),
-];
+(alias, canonical_hub, canonical_sub_hub)
 ```
 
-### Step 3: Run Compilation and Tests
-Verify the code compiles and format is correct:
+Only add an alias when the canonicalization path should intentionally convert that input to the specified destination. Confirm that the destination hub and sub-hub are valid. Add a test that demonstrates the input alias resolves to the expected canonical pair.
+
+---
+
+## 4. Add a new hub
+
+A new hub requires coordinated changes; adding a string to one list is not sufficient.
+
+1. Add the canonical hub ID to `VALID_HUBS`.
+2. Create its sub-hub map and insert a `HubDefinition` into `SUB_HUB_DEFINITIONS`.
+3. Add at least one valid sub-hub and a corresponding `default_subhub_for_hub()` fallback.
+4. Add any required canonical aliases, conflict-resolution rules, or policy exclusions.
+5. Review LLM prompts/validation and any code that assumes the current hub set.
+6. Add tests for registry validity, default routing, and representative classification behavior.
+7. Regenerate and inspect the generated hub router and routing artifacts.
+
+The current registry has four hubs. Update documentation that enumerates hubs only after the code change and generated output have been verified.
+
+---
+
+## 5. Verification
+
+From the repository root:
+
 ```bash
-cargo fmt
+cargo fmt -- --check
+cargo check --tests
 cargo test
 cargo build --release
 ```
 
----
+Then run the repository's normal `aggregate` workflow using a controlled fixture or the intended configured source set. Inspect the generated `skills-aggregated/` output for:
 
-## 🏗️ Adding a New Hub
+- The new hub/sub-hub appears in the generated router.
+- The expected skill rows appear in the correct `routing.csv`.
+- Canonical aliases resolve to the intended destination.
+- Existing hubs and sub-hubs still route correctly.
+- No unexpected broad matches or regressions appear.
 
-Adding a new primary hub requires updating the master registry list:
-
-1. Add the hub name to the static slice `VALID_HUBS` in `src/components/aggregator/rules.rs`:
-   ```rust
-   pub static VALID_HUBS: &[&str] = &[
-       "business",
-       "code-quality",
-       "frontend",
-       "server-side",
-       "new-hub-name", // <-- Added here
-   ];
-   ```
-2. Insert the hub definition mapping into `SUB_HUB_DEFINITIONS` in `rules.rs`.
-3. Update default sub-hub fallbacks in `default_subhub_for_hub()` to ensure a safe default exists.
-4. Rebuild using `cargo build --release`.
+These commands are verification steps, not a claim that they have been run for a particular change.
