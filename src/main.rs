@@ -918,16 +918,6 @@ fn checklist_task_counts(content: &str) -> (usize, usize) {
             continue;
         }
 
-        let marker = trimmed.chars().next();
-        if marker == Some(char::from(96)) || marker == Some('~') {
-            let marker = marker.unwrap();
-            let marker_len = trimmed.chars().take_while(|ch| *ch == marker).count();
-            if marker_len >= 3 {
-                fence = Some((marker, marker_len));
-                continue;
-            }
-        }
-
         let mut visible = String::new();
         let mut rest = line;
         loop {
@@ -948,7 +938,18 @@ fn checklist_task_counts(content: &str) -> (usize, usize) {
             }
         }
 
-        let task = visible.trim_start().as_bytes();
+        let visible_trimmed = visible.trim_start();
+        let marker = visible_trimmed.chars().next();
+        if marker == Some(char::from(96)) || marker == Some('~') {
+            let marker = marker.unwrap();
+            let marker_len = visible_trimmed.chars().take_while(|ch| *ch == marker).count();
+            if marker_len >= 3 {
+                fence = Some((marker, marker_len));
+                continue;
+            }
+        }
+
+        let task = visible_trimmed.as_bytes();
         if task.len() < 5
             || !matches!(task[0], b'-' | b'*' | b'+')
             || task[1] != b' '
@@ -1489,8 +1490,8 @@ mod release_gate_tests {
     fn checklist_parser_ignores_fenced_code_and_html_comments() {
         let fence = char::from(96).to_string().repeat(3);
         let content = format!(
-            "# CLI parity\n- [x] Real completed item.\n\nExample:\n{}markdown\n- [ ] This is only an example.\n{}\n<!--\n- [ ] This is inside an HTML comment.\n-->\n",
-            fence, fence
+            "# CLI parity\n- [x] Real completed item.\n\nExample:\n{}markdown\n- [ ] This is only an example.\n{}\n<!--\n{}\n- [ ] This is inside an HTML comment.\n-->\n",
+            fence, fence, fence
         );
         assert_eq!(checklist_task_counts(&content), (1, 0));
         assert!(validate_parity_checklist(&content).is_ok());
