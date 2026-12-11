@@ -42,15 +42,19 @@ fn generated_root() -> &'static Path {
     Path::new("skills-aggregated")
 }
 
-fn routing_files(root: &Path) -> Vec<PathBuf> {
-    let mut files = WalkDir::new(root)
-        .into_iter()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_file() && entry.file_name() == "routing.csv")
-        .map(|entry| entry.path().to_path_buf())
-        .collect::<Vec<_>>();
+fn routing_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    if !root.is_dir() {
+        return Err(format!("generated output directory is missing: {}", root.display()));
+    }
+    let mut files = Vec::new();
+    for entry in WalkDir::new(root) {
+        let entry = entry.map_err(|error| format!("failed to scan {}: {error}", root.display()))?;
+        if entry.file_type().is_file() && entry.file_name() == "routing.csv" {
+            files.push(entry.path().to_path_buf());
+        }
+    }
     files.sort();
-    files
+    Ok(files)
 }
 
 fn validate_routing_csv(path: &Path) -> Result<usize, String> {
@@ -262,7 +266,7 @@ fn validate_subhub_index(root: &Path) -> Result<(), String> {
         }
     }
 
-    let actual_files = routing_files(root).into_iter().collect::<std::collections::HashSet<_>>();
+    let actual_files = routing_files(root)?.into_iter().collect::<std::collections::HashSet<_>>();
     let indexed_files = indexed.into_iter()
         .map(|path| root.join(path).join("routing.csv"))
         .collect::<std::collections::HashSet<_>>();
@@ -344,7 +348,21 @@ impl Check for CsvSchemaCheck {
 
     fn run(&self) -> DiagnosticStatus {
         let root = generated_root();
-        let files = routing_files(root);
+        let files = match routing_files(root) {
+            Ok(files) => files,
+            Err(error) => {
+                return DiagnosticStatus::Fail {
+                    issues: vec![DiagnosticIssue {
+                        description: error,
+                        location: Some(root.display().to_string()),
+                        current: None,
+                        should_be: Some("Readable generated output tree".to_string()),
+                        why: "Routing validation must not silently skip inaccessible output paths".to_string(),
+                    }],
+                    fix: "Check output directory permissions and rerun aggregate".to_string(),
+                };
+            }
+        };
         if files.is_empty() {
             return DiagnosticStatus::Fail {
                 issues: vec![DiagnosticIssue {
@@ -494,7 +512,21 @@ impl Check for V12RoutingSrcPathCheck {
 
     fn run(&self) -> DiagnosticStatus {
         let root = generated_root();
-        let files = routing_files(root);
+        let files = match routing_files(root) {
+            Ok(files) => files,
+            Err(error) => {
+                return DiagnosticStatus::Fail {
+                    issues: vec![DiagnosticIssue {
+                        description: error,
+                        location: Some(root.display().to_string()),
+                        current: None,
+                        should_be: Some("Readable generated output tree".to_string()),
+                        why: "Source-path validation must not silently skip inaccessible output paths".to_string(),
+                    }],
+                    fix: "Check output directory permissions and rerun aggregate".to_string(),
+                };
+            }
+        };
         if files.is_empty() {
             return DiagnosticStatus::Fail {
                 issues: vec![DiagnosticIssue {
