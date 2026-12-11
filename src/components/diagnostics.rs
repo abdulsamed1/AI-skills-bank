@@ -59,11 +59,14 @@ fn validate_routing_csv(path: &Path) -> Result<usize, String> {
     let headers = reader.headers()
         .map_err(|error| format!("cannot read CSV header: {error}"))?;
     let expected = ["skill_id", "description", "src_path"];
-    if headers.iter().collect::<Vec<_>>() != expected {
+    let actual_headers = headers.iter().collect::<Vec<_>>();
+    if actual_headers.len() != expected.len()
+        || expected.iter().enumerate().any(|(index, expected)| actual_headers[index] != *expected)
+    {
         return Err(format!(
             "expected headers {:?}, found {:?}",
             expected,
-            headers.iter().collect::<Vec<_>>()
+            actual_headers
         ));
     }
 
