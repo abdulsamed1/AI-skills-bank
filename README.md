@@ -66,11 +66,11 @@
 - **Legacy Migration**: Automatic legacy repository directory cleanup.
 
 ### Classification & Routing
-- **Hybrid Pipeline**: Pre-filter keyword rules (90% confidence) + LLM semantic classification (60-95% confidence).
-- **Domain Hubs (12)**: `code-quality`, `server-side`, `frontend`, `business`, and others.
-- **Sub-Hubs (40+)**: `security`, `testing-qa`, `performance`, `ux-design`, etc.
+- **Hybrid Pipeline**: Keyword rules provide deterministic routing signals; eligible skills can receive an additional LLM classification.
+- **Domain Hubs (4)**: `business`, `code-quality`, `frontend`, and `server-side`.
+- **Sub-Hubs (16)**: the curated sub-hub registry documented in [`docs/CLASSIFICATION.md`](./docs/CLASSIFICATION.md).
 - **Conflict Resolution**: Special conflict table ensures domain specialists (e.g., security, testing-qa) always win over generic programming language hubs.
-- **Confidence Scoring**: Path-based (98%), keyword-based (90%), LLM-based (60-95%).
+- **Routing Scores**: Rule and model scores are ranking/decision signals, not calibrated probabilities. A score of `95` does not mean a 95% chance that a classification is correct.
 
 ### Sync & Distribution
 - **Multi-Target Sync**: Automatic distribution to Claude, GitHub Copilot, Hermes, Cursor, Windsurf, Antigravity, and more.
@@ -399,7 +399,7 @@ flowchart TD
 ### Classification Improvements (v2.0+)
 
 1. **Repository Name Substring Matching**:
-   Repository directory names are analyzed using substring matching (e.g., `anthropic-cybersecurity-skills` -> matches `security` -> routes to `code-quality/security`). This runs first with a near-deterministic **98% confidence score**.
+   Repository directory names are analyzed using substring matching (e.g., `anthropic-cybersecurity-skills` -> matches `security` -> routes to `code-quality/security`). This runs early in the rule pipeline and receives a high routing score. The score is a heuristic, not a calibrated probability of correctness.
 2. **Sub-Hub Conflict Resolution**:
    Precedence rules resolve overlap (e.g., `security` wins over programming languages like `python` or `rust`).
 3. **Robust Object Response Support**:
