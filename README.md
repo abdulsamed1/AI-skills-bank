@@ -41,7 +41,7 @@
 
 1. **Aggregates** 8000+ `SKILL.md` files from distributed repositories.
 2. **Deduplicates** by name and description, catching cross-repo clones.
-3. **Classifies** skills into 12 domain hubs and 40+ sub-hubs using a hybrid keyword + LLM approach.
+3. **Classifies** skills into 4 domain hubs and 16 sub-hubs using a hybrid keyword + LLM approach.
 4. **Routes** skills to 12+ AI agent platforms (Claude, Copilot, Cursor, Hermes, etc.).
 5. **Maintains** a canonical cache in `lib/` with automatic updates via file watcher.
 
