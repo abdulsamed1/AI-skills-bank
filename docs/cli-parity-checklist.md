@@ -13,7 +13,7 @@ This checklist records implemented and source-verifiable parity requirements for
 ## Generated artifact validation
 
 - [x] CSV diagnostics validate the native per-sub-hub `routing.csv` schema: `skill_id,description,src_path`.
-- [x] Master-router diagnostics read only `skills-aggregated/AGENTS.md` and verify that every generated hub is linked.
+- [x] Router diagnostics read only `skills-aggregated/AGENTS.md`, verify every generated hub link, and verify each hub router links its generated sub-hub routing files.
 - [x] Hub and sub-hub directories are checked against the canonical registry in `rules.rs`.
 - [x] Every generated sub-hub directory must contain a valid `routing.csv`.
 - [x] Every routing row must include a non-empty `skill_id` and `src_path`; every source path must resolve.
