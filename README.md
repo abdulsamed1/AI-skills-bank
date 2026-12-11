@@ -7,9 +7,9 @@
 [![Rust](https://img.shields.io/badge/rust-1.70%2B-ce422b?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-1f6feb?style=flat-square)](./LICENSE)
 [![CI Status](https://img.shields.io/badge/build-passing-16a34a?style=flat-square)]()
-[![Agents Supported](https://img.shields.io/badge/agents-12%2B-0066cc?style=flat-square)]()
+[![Multi-agent Support](https://img.shields.io/badge/agents-multi--agent-0066cc?style=flat-square)]()
 
-**Aggregate 100+ skill repositories → Deduplicate 8000+ workflows → Classify semantically → Route to AI agents**
+**Aggregate configured skill repositories → Deduplicate skills → Classify semantically → Route to AI agents**
 
 [Features](#-features) • [Quick Start](#-quick-start) • [Documentation](#-documentation) • [FreeLLMAPI Integration](#-freellmapi-integration) • [Troubleshooting](#-troubleshooting)
 
@@ -39,17 +39,17 @@
 
 **skills-bank** is a unified skill aggregation platform designed to solve the "skill discovery bottleneck" for AI agents. Instead of agents searching 100+ distributed GitHub repositories for workflows, skills-bank:
 
-1. **Aggregates** 8000+ `SKILL.md` files from distributed repositories.
-2. **Deduplicates** by name and description, catching cross-repo clones.
-3. **Classifies** skills into 4 domain hubs and 16 sub-hubs using a hybrid keyword + LLM approach.
-4. **Routes** skills to 12+ AI agent platforms (Claude, Copilot, Cursor, Hermes, etc.).
-5. **Maintains** a local repository cache in `lib/`; repository updates are initiated through the CLI pipeline.
+1. **Aggregates** `SKILL.md` files from the repositories listed in `config.json`.
+2. **Deduplicates** exact name/description matches and can run an additional LLM-based semantic duplicate check.
+3. **Classifies** skills into 4 domain hubs and 16 sub-hubs using keyword rules and LLM classification.
+4. **Routes** generated skills to configured AI-agent directories.
+5. **Maintains** a local source-repository cache in `lib/`; repository updates are initiated through the CLI pipeline.
 
-**Result:** Agents access 3,600+ curated, deduplicated skills through a single unified interface.
+The number of collected and retained skills depends on the repositories configured by the user.
 
 ### Core Design Principles
 
-- **Source-of-Truth Loading**: Agents load canonical `SKILL.md` files directly from source repositories, not from catalogs (eliminates hallucination, optimizes tokens).
+- **Source References**: Generated routing metadata points to source `SKILL.md` files, allowing agents and tools to locate the canonical skill content without loading every skill up front.
 - **Hybrid Classification**: Combines fast keyword rules (Step A) with optional LLM semantic classification (Step B).
 - **Smart Deduplication**: Two-key strategy catches both exact collisions and renamed cross-repo clones.
 - **Multi-Tool Support**: Syncs to GitHub Copilot, Claude, Cursor, Hermes, Windsurf, Antigravity, and more.
@@ -60,10 +60,10 @@
 ## ✨ Features
 
 ### Aggregation & Deduplication
-- **Parallel Cloning**: Shallow clone optimization (80% faster, lower disk footprint).
-- **Smart Deduplication**: Normalization and Levenshtein-based matching of name OR description catches cross-repo clones.
-- **Incremental Updates**: Checks for remote updates first via `git fetch --depth 1` and compares HEAD with FETCH_HEAD hashes before executing resets, cleans, or pulls, avoiding disk and network overhead on already up-to-date repositories.
-- **Legacy Migration**: Automatic legacy repository directory cleanup.
+- **Parallel Cloning**: Shallow clones repositories with up to four fetch tasks running concurrently.
+- **Smart Deduplication**: Removes exact case-insensitive name/description duplicates; an additional LLM semantic-deduplication pass evaluates candidate pairs selected by token overlap.
+- **Incremental Updates**: Checks for remote updates with `git fetch --depth 1` and compares `HEAD` with `FETCH_HEAD` before pulling an updated repository.
+- **Legacy Migration**: Provides an explicit `cleanup-legacy` command for cleaning legacy repository directories.
 
 ### Classification & Routing
 - **Hybrid Pipeline**: Keyword rules provide deterministic routing signals; eligible skills can receive an additional LLM classification.
@@ -73,8 +73,8 @@
 - **Routing Scores**: Rule and model scores are ranking/decision signals, not calibrated probabilities. A score of `95` does not mean a 95% chance that a classification is correct.
 
 ### Sync & Distribution
-- **Multi-Target Sync**: Automatic distribution to Claude, GitHub Copilot, Hermes, Cursor, Windsurf, Antigravity, and more.
-- **Atomic updates**: Sync is all-or-nothing; failures don't corrupt state.
+- **Multi-Target Sync**: Distribution to configured targets for Claude, GitHub Copilot, Hermes, Cursor, Windsurf, Antigravity, OpenCode, and the generic `.agents` directory.
+- **Staged Sync Operations**: Directory contents are staged before merging into configured targets, while file writes and link creation use atomic helpers where supported. This is not a transaction across all sync targets.
 - **Junction management**: Safe symlink and junction manipulation on Windows, macOS, and Linux.
 
 ---
@@ -280,7 +280,7 @@ flowchart TD
     subgraph Synchronization["Skill Synchronization Layer"]
         SyncEngine["Synchronizer<br/>Transactional File Operations"]
 
-        Atomic["Atomic Write Boundary<br/>.tmp → fs::rename"]
+        Atomic["Staged Directory Copy<br/>and Atomic Link Operations"]
 
         PlatformFS["Platform Filesystem Abstraction<br/>Unix Symlinks / Windows Junctions"]
 
@@ -468,6 +468,7 @@ GROQ_API_KEY=your_groq_api_key_here
 | **Claude** | `.claude/skills/` | `~/.claude/skills/` |
 | **Hermes** | `.hermes/skills/` | `~/.hermes/skills/` |
 | **GitHub Copilot** | `.github/skills/` | `~/.agents/skills/` (configured target) |
+| **OpenCode** | `.opencode/skills/` | `~/.config/opencode/skills/` |
 | **Cursor** | `.cursor/skills/` | `~/.cursor/skills/` |
 | **Windsurf** | `.windsurf/skills/` | `~/.codeium/windsurf/skills/` |
 | **Antigravity** | `.agent/skills/` | `~/.agent/skills/` |
