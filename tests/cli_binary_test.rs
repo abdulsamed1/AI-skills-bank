@@ -4,9 +4,6 @@ use std::path::PathBuf;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("cli has parent")
-        .to_path_buf()
 }
 
 #[test]
