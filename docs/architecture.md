@@ -235,7 +235,7 @@ The implementation therefore provides useful per-operation staging and link-safe
 
 ## 9. Diagnostics and release checks
 
-The `doctor` command runs the checks registered by `src/components/diagnostics.rs`. The generated-artifact checks validate the native output under `skills-aggregated/`: per-sub-hub `routing.csv` headers and required fields, the generated `AGENTS.md` and its hub links, generated hub/sub-hub directories against the canonical registry in `rules.rs`, source-path resolution, and agreement between `subhub-index.json` and the routing files. They do not depend on the optional legacy `hub-manifests.csv` output.
+The `doctor` command runs the checks registered by `src/components/diagnostics.rs`. The generated-artifact checks validate the native output under `skills-aggregated/`: per-sub-hub `routing.csv` headers and required fields, the generated `AGENTS.md`, hub routers and their sub-hub links, generated hub/sub-hub directories against the canonical registry in `rules.rs`, source-path resolution, and agreement between `subhub-index.json` and the routing files. They do not depend on the optional legacy `hub-manifests.csv` output.
 
 The `release-gate` command:
 1. Runs diagnostics and requires every registered check to pass (health score 100%).
