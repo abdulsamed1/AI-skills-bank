@@ -1,85 +1,45 @@
 # Contributing to skills-bank
 
-Thank you for your interest in contributing to `skills-bank`! This project provides a high-performance, ultra-lightweight skill aggregation, semantic classification, and routing layer for AI agents, written in Rust.
+Thank you for your interest in contributing to `skills-bank`.
 
----
-
-## Code of Conduct
-
-All contributors are expected to uphold a professional, collaborative, and harassment-free environment.
-
----
-
-## Development Setup
+## Development setup
 
 ### Prerequisites
 
-- **Rust 1.70+** & Cargo ([Install via rustup](https://www.rust-lang.org/tools/install))
-- **Git**
-- **Node.js 18+** (optional, for the npm distribution wrapper)
+- Rust and Cargo. The repository uses Rust Edition 2021, but `Cargo.toml` does not declare a minimum supported Rust version.
+- Git CLI for repository fetching.
+- Node.js 18 or newer only when working with the optional npm launcher.
 
-### Getting Started
+### Build configuration caveat
 
-1. **Clone the repository**:
-   ```bash
-   git clone https://github.com/abdulsamed1/AI-skills-bank.git
-   cd AI-skills-bank
-   ```
+Before building on a machine other than the maintainer's environment, inspect `.cargo/config.toml`. It currently points to an absolute `cc-wrapper` path under `/home/abdu/production/skills-bank`. That path is machine-specific and must be adjusted or replaced for your environment.
 
-2. **Verify the environment**:
-   ```bash
-   cargo check --tests
-   ```
+### Verify changes
 
-3. **Run the test suite**:
-   ```bash
-   cargo test
-   ```
+```bash
+cargo check --tests
+cargo test
+cargo fmt -- --check
+cargo build --release
+```
 
-4. **Build the release binary**:
-   ```bash
-   cargo build --release
-   ```
-   The resulting binary will be located at `target/release/skills-bank`.
+The Rust executable is produced at `target/release/skills-bank` when the release build succeeds.
 
----
+## Repository guardrails
 
-## Architectural Invariants & Guardrails
+1. **Do not scan `lib/` casually.** It is the raw clone cache and can contain a very large number of files. Never run repository-wide recursive globs such as `**/SKILL.md` from the repository root. For curated discovery, follow the generated `skills-aggregated/AGENTS.md` → hub `SKILL.md` → sub-hub `routing.csv` path.
+2. **Understand filesystem semantics before changing sync.** The helpers in `src/utils/atomicity.rs` provide temporary-file writes, link creation, and staged directory merge-copy. They include direct-write fallbacks, and directory sync merges rather than replacing the destination tree. Do not describe the whole pipeline or all sync targets as one atomic transaction.
+3. **Preserve existing user data.** Review the behavior of `create_link_atomic` versus `create_link_atomic_force` before changing destination handling. The force variant can move an existing real directory to a timestamped backup before creating a link.
+4. **Use structured errors.** Prefer the project's domain errors for component-level failures and contextual errors at CLI boundaries. Avoid adding unchecked `unwrap()` calls to production paths.
+5. **Add tests for behavior changes.** Routing rules, normalization, classification precedence, filesystem operations, and command behavior should have focused regression coverage.
 
-When working on `skills-bank`, keep the following rules in mind:
+## Pull request process
 
-1. **Guardrail on `lib/` (Non-Negotiable)**:
-   - The `lib/` directory contains raw clone caches (2GB+, 10,000+ files).
-   - **NEVER** run recursive globs (like `**/SKILL.md`) against the repository root or scan `lib/` directly.
-   - Always follow the canonical 3-hop routing model:
-     `skills-aggregated/AGENTS.md` ➔ `skills-aggregated/<hub>/SKILL.md` ➔ `<sub-hub>/routing.csv`.
-
-2. **Atomic File and Symlink Operations**:
-   - All disk mutations (manifest updates, directory syncs, symlink creation) must use the helpers in `src/utils/atomicity.rs`. Operations must be crash-resilient and cross-platform (Windows junctions, macOS/Linux symlinks).
-
-3. **Error Handling**:
-   - Prefer structured domain errors using `thiserror` for library components and `anyhow` for top-level CLI handlers. Avoid `unwrap()` on production paths.
-
-4. **Test Coverage**:
-   - Any new routing logic, normalization rules, or sync mechanics must include unit tests in `tests/`.
-
----
-
-## Pull Request Process
-
-1. **Create a topic branch**:
+1. Create a topic branch:
    ```bash
    git checkout -b feature/your-feature-name
    ```
-
-2. **Implement your changes** and add relevant unit/integration tests.
-
-3. **Verify tests and formatting**:
-   ```bash
-   cargo test
-   cargo fmt -- --check
-   ```
-
-4. **Commit with descriptive messages** and push to your fork.
-
-5. **Open a Pull Request** against `master`, detailing your implementation and test evidence.
+2. Implement the change and add relevant tests.
+3. Run the verification commands above. Report commands that could not be run and the reason.
+4. Commit with a descriptive message and push your branch.
+5. Open a pull request against `master`, explaining the behavior change, compatibility impact, and test evidence.
