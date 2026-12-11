@@ -424,7 +424,7 @@ impl Check for MasterRouterCheck {
 struct V11SubHubRoutingCheck;
 impl Check for V11SubHubRoutingCheck {
     fn name(&self) -> &str {
-        "V11 Canonical Hub/Sub-hub Routing Coverage"
+        "V11 Generated Hub/Sub-hub Registry Consistency"
     }
 
     fn run(&self) -> DiagnosticStatus {
@@ -727,11 +727,11 @@ mod tests {
     fn routing_csv_rejects_wrong_schema_and_empty_source() {
         let temp = tempfile::tempdir().unwrap();
         let wrong = temp.path().join("wrong.csv");
-        fs::write(&wrong, "hub,sub_hub,skill_id,description,outputs\\n").unwrap();
+        fs::write(&wrong, "hub,sub_hub,skill_id,description,outputs\n").unwrap();
         assert!(validate_routing_csv(&wrong).unwrap_err().contains("expected headers"));
 
         let empty_source = temp.path().join("empty-source.csv");
-        fs::write(&empty_source, "skill_id,description,src_path\\nskill,description,\\n").unwrap();
+        fs::write(&empty_source, "skill_id,description,src_path\nskill,description,\n").unwrap();
         assert!(validate_routing_csv(&empty_source).unwrap_err().contains("empty src_path"));
     }
 
@@ -741,9 +741,9 @@ mod tests {
         let root = temp.path();
         fs::create_dir_all(root.join("frontend")).unwrap();
         fs::write(root.join("frontend/SKILL.md"), "# Frontend").unwrap();
-        fs::write(root.join("AGENTS.md"), "# Skills Bank Master Router\\n\\n## Skill Hubs\\n\\n## How To Use\\n\\n## Anti-Hallucination Guardrails\\n").unwrap();
+        fs::write(root.join("AGENTS.md"), "# Skills Bank Master Router\n\n## Skill Hubs\n\n## How To Use\n\n## Anti-Hallucination Guardrails\n").unwrap();
         assert!(validate_master_router(root).unwrap_err().contains("does not link"));
-        fs::write(root.join("AGENTS.md"), "# Skills Bank Master Router\\n\\n## Skill Hubs\\n| frontend | 1 | frontend/SKILL.md |\\n\\n## How To Use\\n\\n## Anti-Hallucination Guardrails\\n").unwrap();
+        fs::write(root.join("AGENTS.md"), "# Skills Bank Master Router\n\n## Skill Hubs\n| frontend | 1 | frontend/SKILL.md |\n\n## How To Use\n\n## Anti-Hallucination Guardrails\n").unwrap();
         assert!(validate_master_router(root).is_ok());
     }
 
