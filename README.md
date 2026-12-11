@@ -89,43 +89,31 @@
 
 ---
 
-## 🚄 [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) Integration
+## 🚄 Optional [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) Integration
 
-### The Problem: LLM Rate Limits
-When classifying 8000+ skills, your LLM provider will hit rate limits. Individual providers (Groq, OpenAI, Anthropic) each have free-tier limits (e.g., Groq: ~120 requests/min), which can cause cascading failures during aggregation.
+skills-bank can use FreeLLMAPI as an LLM proxy provider. This is optional; the default provider configuration is defined by `GV_PROVIDER_PRIMARY` in `.env`.
 
-### The Solution: FreeLLMAPI
-**[FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi)** is a unified proxy that aggregates 12+ free LLM providers behind a single OpenAI-compatible endpoint. It automatically falls back when a provider rate-limits, eliminating rate-limit errors during aggregation.
+### Configure the integration
 
-```
-skills-bank (classification)
-     │
-     ▼
-FreeLLMAPI (unified proxy)
-     │ (automatic fallback/rotation)
-     ├─ Google Gemini (1,500 RPM)
-     ├─ Groq (120 RPM)
-     ├─ Cerebras (200 RPM)
-     ├─ SambaNova (100 RPM)
-     ├─ Mistral (100 RPM)
-     ├─ OpenRouter (20 RPM)
-     ├─ GitHub Models (100 RPM)
-     ├─ Cloudflare (10,000 req/day)
-     ├─ Cohere (100 RPM)
-     └─ (Others: Z.ai, NVIDIA, HuggingFace)
+The repository includes [`setup-freellmapi.sh`](./setup-freellmapi.sh), which:
+
+1. Checks for Node.js and Git.
+2. Clones FreeLLMAPI if it is not already present in the expected locations.
+3. Installs the proxy project's dependencies and initializes its database.
+4. Configures the skills-bank `.env` to use the `freellmapi` provider and its local endpoint.
+
+After setup, start the proxy from its directory:
+
+```bash
+cd freellmapi
+npm run dev
 ```
 
-**Total capacity:** ~1.3 billion tokens/month (free tier combined)
+Then add provider API keys through the FreeLLMAPI dashboard. The setup script configures the proxy connection; it does not start the proxy server for you.
 
-### Setup [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi)
+### Runtime behavior
 
-The entire workspace is consolidated under a **single source of truth** configuration file at `freellmapi/.env`. native Unix symlinks pointing back to this centralized environment file.
-
-To configure the proxy and automatically seed your provider keys:
-
-1. Consolidated environment config is managed centrally at `freellmapi/.env`.
-2. A database seeding script automatically reads upstream provider API keys, encrypts them using FreeLLMAPI's native AES-256-GCM, and seeds them into the SQLite database.
-3. The unified API key is synchronized automatically to `freellmapi`.
+When `freellmapi` or `custom` is selected as the primary provider, skills-bank treats it as a proxy provider and skips adding its own direct-provider fallback list. The proxy must therefore be running and configured to handle provider routing. See [`src/components/native_pipeline.rs`](./src/components/native_pipeline.rs) for the provider selection and fallback behavior.
 
 ---
 
@@ -192,37 +180,27 @@ The `setup`/`init` and `tui` commands are archived; the current implementation d
 ### Multi-Stage Pipeline
 
 ```
- 8000+ SKILL.md files
+SKILL.md discovery and YAML parsing
         │
         ▼
- ┌──────────────┐
- │  YAML Parse  │  Extract name, description, triggers
- └──────┬───────┘
-            │
-            ▼
- ┌──────────────┐
- │  Keyword     │  Fast token-based routing to hub/sub-hub
- │  Rules       │  (fallback if LLM unavailable)
- └──────┬───────┘
-            │
-            ▼
- ┌──────────────┐
- │  Dedup Check │  Name OR Description Levenshtein HashSet
- └──────┬───────┘
-            │
-            ▼
- ┌──────────────────────────────────────┐
- │  Hybrid Exclusion + LLM Classify     │
- │  Step A: Keyword pre-filter          │
- │  Step B: LLM semantic classify       │
- │         (supports JSON object parser)│
- └──────┬───────────────────────────────┘
-            │
-            ▼
- ┌──────────────┐
- │  Output      │  routing.csv, per-hub manifests,
- │  Artifacts   │  subhub-index.json
- └──────────────┘
+Initial keyword rules and policy filtering
+        │
+        ▼
+Exact duplicate removal (name or description)
+        │
+        ▼
+LLM classification (enabled by default)
+        │  On LLM failure or when disabled:
+        │  keyword rules provide the fallback
+        ▼
+Manual overrides (take precedence over LLM results)
+        │
+        ▼
+Hard-coded exclusions and routing validation
+        │
+        ▼
+Generated routing files, hub manifests,
+and subhub-index.json
 ```
 
 ---
@@ -240,15 +218,15 @@ flowchart TD
     end
 
     subgraph CLI["Native Rust CLI Engine"]
-        Binary["skills-bank Native Binary<br/>Rust 2024"]
+        Binary["skills-bank Native Binary<br/>Rust 2021"]
 
-        Clap["CLI Command Router<br/>clap v4"]
+        Clap["CLI Command Dispatch<br/>src/main.rs"]
         App["Application State<br/>App = Runtime Source of Truth"]
 
         FetchCmd["fetch"]
         SyncCmd["sync"]
         AggregateCmd["aggregate"]
-        DiagnosticsCmd["diagnostics"]
+        DiagnosticsCmd["doctor"]
 
         Binary --> Clap
         Clap --> App
@@ -489,7 +467,7 @@ GROQ_API_KEY=your_groq_api_key_here
 |-------|--------------------|------------------|
 | **Claude** | `.claude/skills/` | `~/.claude/skills/` |
 | **Hermes** | `.hermes/skills/` | `~/.hermes/skills/` |
-| **GitHub Copilot** | `.github/skills/` | `~/.github/skills/` |
+| **GitHub Copilot** | `.github/skills/` | `~/.agents/skills/` (configured target) |
 | **Cursor** | `.cursor/skills/` | `~/.cursor/skills/` |
 | **Windsurf** | `.windsurf/skills/` | `~/.codeium/windsurf/skills/` |
 | **Antigravity** | `.agent/skills/` | `~/.agent/skills/` |
