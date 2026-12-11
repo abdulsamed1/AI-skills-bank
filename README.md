@@ -43,7 +43,7 @@
 2. **Deduplicates** by name and description, catching cross-repo clones.
 3. **Classifies** skills into 4 domain hubs and 16 sub-hubs using a hybrid keyword + LLM approach.
 4. **Routes** skills to 12+ AI agent platforms (Claude, Copilot, Cursor, Hermes, etc.).
-5. **Maintains** a canonical cache in `lib/` with automatic updates via file watcher.
+5. **Maintains** a local repository cache in `lib/`; repository updates are initiated through the CLI pipeline.
 
 **Result:** Agents access 3,600+ curated, deduplicated skills through a single unified interface.
 
@@ -139,21 +139,32 @@ cd AI-skills-bank
 cargo build --release
 ```
 
-### 2. Run Aggregation
+### 2. Review the Configuration
+
+The repository includes a `config.json` file. Review its repository list and sync settings before running the pipeline. The interactive `setup` command is currently archived and is not a working setup wizard.
+
+### 3. Fetch and Aggregate Skills
 
 ```bash
-# First-time interactive setup
-./target/release/skills-bank setup
-
-# Execute the aggregation pipeline
+./target/release/skills-bank fetch
 ./target/release/skills-bank aggregate
 ```
 
-### 3. Sync to Your Tools
+### 4. Preview and Apply Sync
+
+Always inspect the proposed changes before syncing:
+
+```bash
+./target/release/skills-bank sync --dry-run
+```
+
+If the preview is correct, run:
 
 ```bash
 ./target/release/skills-bank sync
 ```
+
+`sync` applies changes to the configured target directories. Review `config.json` before running it.
 
 ---
 
@@ -161,15 +172,18 @@ cargo build --release
 
 | Command | Purpose | When to Use |
 |---------|---------|-------------|
-| `setup` | Interactive configuration wizard | Initial setup or configuration change |
-| `aggregate` | Collect, deduplicate, classify, and route skills | First run or when repositories change |
-| `sync` | Distribute aggregated skills to configured AI tool directories | After aggregation completes |
-| `run` | Execute the full pipeline (`aggregate` → `sync`) in sequence | Automated daily updates |
-| `watch` | Auto-trigger aggregation on config changes (file watcher) | Local development / hot-reload |
-| `add-repo <URL>` | Add a new skill repository | Onboarding a new source repository |
-| `doctor` | Validate installation and report repository state | Troubleshooting or pre-cleanup inspection |
-| `release-gate` | Validate aggregation output integrity | Before releases or production sync |
-| `cleanup-legacy-duplicates` | Remove legacy repository folders | Migration from older versions |
+| `run` | Fetch configured repositories, aggregate skills, then sync them | Run the complete pipeline |
+| `fetch` | Clone or update configured source repositories | Refresh the local repository cache |
+| `aggregate` | Process cached skills and generate the aggregated output | After fetching repositories |
+| `sync` | Distribute aggregated skills to configured AI tool directories; supports `--dry-run` | Preview first, then apply changes |
+| `add-repo <URL>` | Add a repository to the configuration and run its targeted pipeline | Onboarding a source repository |
+| `list [hub]` | List aggregated skills, optionally filtered by hub | Browse generated output |
+| `search <query>` | Search aggregated skills by name or description | Find a skill in generated output |
+| `doctor` | Run repository diagnostics | Troubleshooting |
+| `release-gate` | Validate aggregation output integrity | Before a release or production sync |
+| `cleanup-legacy` | Remove legacy repository folders | Migration from older layouts |
+
+The `setup`/`init` and `tui` commands are archived; the current implementation does not provide the interactive setup wizard or TUI. There is no `watch` command in the current CLI.
 
 ---
 
@@ -437,31 +451,35 @@ skills-bank/
 
 ## ⚙️ Environment Variables
 
-The project loads environment variables via a symlink `skills-bank/.env` pointing to the centralized configuration at `freellmapi/.env`. Update settings inside `freellmapi/.env` to configure:
+The CLI loads environment variables from a `.env` file in its working directory. Use the tracked [`.env.example`](./.env.example) as the configuration template:
 
-### Core Configuration
 ```bash
-PARALLEL_JOBS=8                    # CPU threads for parallel cloning (default: auto)
-SKILL_MANAGE_DEBUG=1              # Enable debug logging
-
-# Deduplication thresholds
-DEDUP_DESC_THRESHOLD=0.8          # Levenshtein distance for description matching
-DEDUP_NAME_THRESHOLD=0.7          # Levenshtein distance for name matching
+cp .env.example .env
 ```
 
-### LLM Classification Configuration
-```bash
-LLM_PROVIDER=freellmapi           # 'freellmapi', 'groq', 'openai', 'claude', 'gemini'
-LLM_API_KEY=freellmapi-...        # API Key (unified key if using freellmapi)
-LLM_API_URL=http://localhost:3001/v1 # API Endpoint (default: local proxy)
-LLM_MODEL=auto                    # Model identifier ('auto' for proxy routing)
+Add credentials for the provider you intend to use, and do not commit the populated `.env` file. The template documents the supported provider credentials and the current LLM pipeline settings.
 
-# Batch processing
-LLM_BATCH_SIZE=10                 # Number of skills to process in a single batch
-LLM_CONCURRENCY=5                 # Concurrent batch request limit
-LLM_MAX_RETRIES=3                 # Max retry attempts for failed batches
-LLM_INITIAL_BACKOFF_MS=500        # Exponential backoff base duration
+### Core LLM Pipeline Settings
+
+```bash
+LLM_ENABLED=true
+LLM_BATCH_SIZE=10
+LLM_CONCURRENCY=5
+LLM_MAX_RETRIES=3
+LLM_INITIAL_BACKOFF_MS=500
+LLM_MAX_BACKOFF_MS=10000
+LLM_TIMEOUT_SECS=30
 ```
+
+### Provider Selection and Credentials
+
+```bash
+GV_PROVIDER_PRIMARY=groq
+GV_PROVIDER_FALLBACKS=mistral,sambanova,cerebras,hyperbolic,cloudflare,memos,ollama
+GROQ_API_KEY=your_groq_api_key_here
+```
+
+`GV_PROVIDER_PRIMARY` selects the primary provider and `GV_PROVIDER_FALLBACKS` lists fallback providers. Configure the corresponding API keys in `.env`; the full list is maintained in [`.env.example`](./.env.example).
 
 ---
 
@@ -471,7 +489,7 @@ LLM_INITIAL_BACKOFF_MS=500        # Exponential backoff base duration
 |-------|--------------------|------------------|
 | **Claude** | `.claude/skills/` | `~/.claude/skills/` |
 | **Hermes** | `.hermes/skills/` | `~/.hermes/skills/` |
-| **GitHub Copilot** | `.agents/skills/` | `~/.agents/skills/` |
+| **GitHub Copilot** | `.github/skills/` | `~/.github/skills/` |
 | **Cursor** | `.cursor/skills/` | `~/.cursor/skills/` |
 | **Windsurf** | `.windsurf/skills/` | `~/.codeium/windsurf/skills/` |
 | **Antigravity** | `.agent/skills/` | `~/.agent/skills/` |
