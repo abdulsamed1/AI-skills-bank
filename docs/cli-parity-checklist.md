@@ -7,7 +7,7 @@ This checklist records implemented and source-verifiable parity requirements for
 - [x] The active CLI dispatch exposes the documented operational commands through `src/main.rs`.
 - [x] `doctor` runs the registered diagnostics and reports a health score.
 - [x] `release-gate` requires every diagnostic check to pass, a non-empty completed checklist, and a successful `cargo test` run.
-- [x] The checklist parser counts Markdown task-list items only; fenced code examples and HTML comments are ignored.
+- [x] The checklist parser counts Markdown task-list items only; fenced code examples and HTML comments are ignored, and unclosed fences/comments fail validation.
 - [x] The success message describes the local checks that actually ran and does not claim production rollout readiness.
 
 ## Generated artifact validation
