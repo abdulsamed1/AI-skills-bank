@@ -347,7 +347,7 @@ impl Check for CsvSchemaCheck {
     }
 }
 
-// 4. Repo Integrity Check// 4. Repo Integrity Check (Parallel)
+// 4. Repo Integrity Check (Parallel)
 struct RepoIntegrityCheck;
 impl Check for RepoIntegrityCheck {
     fn name(&self) -> &str {
@@ -550,7 +550,7 @@ impl Check for ClassificationIntegrityCheck {
     }
 }
 
-pub struct Diagnostics;pub struct Diagnostics;
+pub struct Diagnostics;
 
 impl Diagnostics {
     pub fn new() -> Self {
