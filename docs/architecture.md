@@ -240,7 +240,7 @@ The `doctor` command runs the checks registered by `src/components/diagnostics.r
 The `release-gate` command:
 1. Runs diagnostics and requires every registered check to pass (health score 100%).
 2. Requires `docs/cli-parity-checklist.md` to contain at least one actual Markdown task-list item and no unchecked task items.
-3. Ignores task-like examples inside fenced code blocks and HTML comments.
+3. Ignores task-like examples inside fenced code blocks and HTML comments, and rejects unclosed fences or comments.
 4. Runs `cargo test` from the CLI package directory.
 5. Reports only that these local checks passed; it does not claim production rollout readiness.
 
