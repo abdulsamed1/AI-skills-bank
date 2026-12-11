@@ -194,6 +194,9 @@ Initial keyword rules and policy filtering
 Exact duplicate removal (name or description)
         │
         ▼
+Optional LLM semantic duplicate check
+        │
+        ▼
 LLM classification (enabled by default)
         │  On LLM failure or when disabled:
         │  keyword rules provide the fallback
@@ -201,7 +204,8 @@ LLM classification (enabled by default)
 Manual overrides (take precedence over LLM results)
         │
         ▼
-Hard-coded exclusions and routing validation
+Hard-coded exclusions, persisted-routing fallback,
+and hub/sub-hub validation
         │
         ▼
 Generated routing files, hub manifests,
@@ -213,31 +217,35 @@ and subhub-index.json
 ```mermaid
 flowchart TD
     CLI["CLI entry point<br/>src/main.rs"]
-    Config["config.json<br/>repositories and sync targets"]
-    Env[".env<br/>LLM provider and credentials"]
+    Config["config.json<br/>repository list and sync targets"]
+    Env[".env<br/>LLM provider settings and credentials"]
+
     Fetch["fetch<br/>clone or update repositories"]
-    Cache["lib/<br/>local repository cache"]
+    Cache["lib/<br/>local source-repository cache"]
     Scan["Aggregator<br/>scan src/ and lib/ for SKILL.md"]
-    Rules["Parse metadata<br/>apply keyword rules and exclusions"]
-    Dedup["Exact duplicate removal<br/>name and description"]
-    LLM["LLM classification<br/>when enabled"]
+    Parse["Parse metadata<br/>apply keyword rules and policy exclusions"]
+    ExactDedup["Exact duplicate removal<br/>name and description"]
+    SemanticDedup["Optional LLM semantic deduplication"]
+    Classify["LLM classification<br/>enabled by default"]
     Overrides["Manual overrides<br/>hard exclusions and persisted routing"]
-    Output["skills-aggregated/<br/>routing and hub artifacts"]
-    Sync["sync<br/>copy or link to configured targets"]
-    Targets["AI-agent skill directories"]
+    Artifacts["skills-aggregated/<br/>routing and hub artifacts"]
+    Sync["sync<br/>copy or link generated skills"]
+    Targets["Configured agent directories"]
     Doctor["doctor<br/>repository diagnostics"]
 
     CLI --> Fetch
     Config --> Fetch
     Fetch --> Cache
     Cache --> Scan
-    Scan --> Rules
-    Rules --> Dedup
-    Dedup --> LLM
-    Env --> LLM
-    LLM --> Overrides
-    Overrides --> Output
-    Output --> Sync
+    Scan --> Parse
+    Parse --> ExactDedup
+    ExactDedup --> SemanticDedup
+    SemanticDedup --> Classify
+    Env --> SemanticDedup
+    Env --> Classify
+    Classify --> Overrides
+    Overrides --> Artifacts
+    Artifacts --> Sync
     Config --> Sync
     Sync --> Targets
     CLI --> Doctor
