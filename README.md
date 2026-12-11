@@ -4,9 +4,9 @@
 
 **High-performance skill aggregation, classification & routing platform for AI agents.**
 
-[![Rust](https://img.shields.io/badge/rust-1.70%2B-ce422b?style=flat-square&logo=rust)](https://www.rust-lang.org/)
+[![Rust Edition](https://img.shields.io/badge/rust-edition%202021-ce422b?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-1f6feb?style=flat-square)](./LICENSE)
-[![CI Status](https://img.shields.io/badge/build-passing-16a34a?style=flat-square)]()
+
 [![Multi-agent Support](https://img.shields.io/badge/agents-multi--agent-0066cc?style=flat-square)]()
 
 **Aggregate configured skill repositories → Deduplicate skills → Classify semantically → Route to AI agents**
@@ -81,10 +81,10 @@ The number of collected and retained skills depends on the repositories configur
 
 ## 🔧 Prerequisites
 
-- **Rust 1.70+** ([Install](https://www.rust-lang.org/tools/install))
+- **Rust toolchain** ([Install](https://www.rust-lang.org/tools/install)); `Cargo.toml` uses Edition 2021 and does not declare a minimum Rust version.
 - **Git** (for repository cloning)
-- **~2GB disk space** (for aggregated skills cache)
-- **Node.js 20+** (optional, only if running FreeLLMAPI locally)
+- **Disk space** depends on the repositories configured and the resulting local cache.
+- **Node.js 18+** (optional, only if running the FreeLLMAPI setup script locally)
 
 
 ---
@@ -124,6 +124,11 @@ When `freellmapi` or `custom` is selected as the primary provider, skills-bank t
 ```bash
 git clone https://github.com/abdulsamed1/AI-skills-bank.git
 cd AI-skills-bank
+```
+
+**Build configuration note:** The checked-in `.cargo/config.toml` and `cc-wrapper` currently reference an absolute Zig toolchain path from the maintainer's machine. On another machine, update those paths to a valid local toolchain or replace the custom linker configuration before building.
+
+```bash
 cargo build --release
 ```
 
@@ -207,185 +212,35 @@ and subhub-index.json
 
 ```mermaid
 flowchart TD
+    CLI["CLI entry point<br/>src/main.rs"]
+    Config["config.json<br/>repositories and sync targets"]
+    Env[".env<br/>LLM provider and credentials"]
+    Fetch["fetch<br/>clone or update repositories"]
+    Cache["lib/<br/>local repository cache"]
+    Scan["Aggregator<br/>scan src/ and lib/ for SKILL.md"]
+    Rules["Parse metadata<br/>apply keyword rules and exclusions"]
+    Dedup["Exact duplicate removal<br/>name and description"]
+    LLM["LLM classification<br/>when enabled"]
+    Overrides["Manual overrides<br/>hard exclusions and persisted routing"]
+    Output["skills-aggregated/<br/>routing and hub artifacts"]
+    Sync["sync<br/>copy or link to configured targets"]
+    Targets["AI-agent skill directories"]
+    Doctor["doctor<br/>repository diagnostics"]
 
-    subgraph Distribution["Distribution & Runtime Boundary"]
-        NPM["NPM Package / NPX<br/>skills-bank"]
-        Shim["JavaScript Binary Shim<br/>Platform Detection & Binary Launch"]
-        Integrity["SHA-256 Binary Integrity Gate<br/>Verify Before Execution"]
-
-        NPM --> Shim
-        Shim --> Integrity
-    end
-
-    subgraph CLI["Native Rust CLI Engine"]
-        Binary["skills-bank Native Binary<br/>Rust 2021"]
-
-        Clap["CLI Command Dispatch<br/>src/main.rs"]
-        App["Application State<br/>App = Runtime Source of Truth"]
-
-        FetchCmd["fetch"]
-        SyncCmd["sync"]
-        AggregateCmd["aggregate"]
-        DiagnosticsCmd["doctor"]
-
-        Binary --> Clap
-        Clap --> App
-
-        App --> FetchCmd
-        App --> SyncCmd
-        App --> AggregateCmd
-        App --> DiagnosticsCmd
-    end
-
-    Integrity --> Binary
-
-    subgraph RepositoryPipeline["Repository Acquisition Pipeline"]
-        Config[("config.json<br/>Repository Source of Truth")]
-
-        Fetcher["Fetcher<br/>Async Tokio I/O"]
-
-        GitHub["GitHub API / Git Protocol<br/>Remote Repository Source"]
-
-        LocalRepos["Local Repository / Skills Tree<br/>lib/"]
-
-        Config --> Fetcher
-        Fetcher --> GitHub
-        GitHub --> Fetcher
-        Fetcher --> LocalRepos
-    end
-
-    FetchCmd --> Config
-    FetchCmd --> Fetcher
-
-    subgraph Processing["Parallel Skill Processing Engine"]
-        Scanner["Filesystem Scanner<br/>Discover SKILL.md Files"]
-
-        Rayon["Rayon Parallel Iterators<br/>Data-Parallel Processing"]
-
-        Dedup["Smart Deduplication Engine<br/>Canonical Skill Selection"]
-
-        Rules["Aggregation Rules<br/>Classification / Filtering"]
-
-        Manifest["hub-manifests.csv<br/>Central Routing Manifest"]
-
-        LocalRepos --> Scanner
-        Scanner --> Rayon
-        Rayon --> Dedup
-        Dedup --> Rules
-        Rules --> Manifest
-    end
-
-    AggregateCmd --> Scanner
-
-    subgraph Synchronization["Skill Synchronization Layer"]
-        SyncEngine["Synchronizer<br/>Transactional File Operations"]
-
-        Atomic["Staged Directory Copy<br/>and Atomic Link Operations"]
-
-        PlatformFS["Platform Filesystem Abstraction<br/>Unix Symlinks / Windows Junctions"]
-
-        AgentPaths["Agent-Accessible Skill Paths"]
-
-        SyncCmd --> SyncEngine
-        SyncEngine --> Atomic
-        Atomic --> PlatformFS
-        PlatformFS --> AgentPaths
-    end
-
-    LocalRepos --> SyncEngine
-
-    subgraph Diagnostics["Diagnostics & Validation"]
-        DiagnosticEngine["Diagnostics Engine<br/>Strict Schema Validation"]
-
-        Schema["Skill / Repository Schema Checks"]
-
-        Output["Structured Diagnostic Results"]
-
-        DiagnosticsCmd --> DiagnosticEngine
-        DiagnosticEngine --> Schema
-        Schema --> Output
-    end
-
-    subgraph RuntimeCommunication["Runtime Communication"]
-        Events["tokio::sync::mpsc<br/>Worker Event Channel"]
-
-        Progress["Progress Reporting<br/>Bounded Progress / Spinner"]
-
-        JSON["Machine Output<br/>--json"]
-
-        Human["Human-readable CLI Output"]
-
-        App --> Events
-
-        Fetcher -.-> Events
-        Rayon -.-> Events
-        SyncEngine -.-> Events
-        DiagnosticEngine -.-> Events
-
-        Events --> Progress
-        Events --> JSON
-        Events --> Human
-    end
-
-    subgraph LLM["Optional LLM Proxy Layer"]
-        LLMConfig["LLM Configuration<br/>LLM_PROVIDER / API_KEY / API_URL"]
-
-        Provider["OpenAI-Compatible Endpoint"]
-
-        Failover["Provider Failover / Rotation"]
-
-        LLMConfig --> Failover
-        Failover --> Provider
-    end
-
-    Binary -. "Semantic Requests" .-> LLMConfig
-
-    subgraph State["Portable Local State"]
-        Config
-        Manifest
-    end
-
-    subgraph BuildRelease["Build & Release Infrastructure"]
-        GitHubActions["GitHub Actions<br/>Cross-Platform Build Matrix"]
-
-        Cargo["Cargo Build System<br/>Release Profiles"]
-
-        Dist["cargo-dist<br/>Artifact & GitHub Release Generation"]
-
-        Targets["Windows x86_64<br/>macOS x86_64 / ARM64<br/>Linux x86_64 musl"]
-
-        NPMRegistry["Public NPM Registry"]
-
-        GitHubActions --> Cargo
-        Cargo --> Dist
-        Dist --> Targets
-        Targets --> NPMRegistry
-    end
-
-    subgraph Toolchain["Self-Contained Compilation Toolchain"]
-        Zig["Bundled Zig 0.13.0"]
-        Wrapper["cc-wrapper<br/>Zig cc Compiler Wrapper"]
-        CargoConfig[".cargo/config.toml<br/>Compiler / Linker Configuration"]
-
-        Zig --> Wrapper
-        Wrapper --> CargoConfig
-    end
-
-    CargoConfig --> Cargo
-
-    subgraph Security["Cross-Cutting Security & Reliability"]
-        SHA["SHA-256 Binary Verification"]
-        Atomicity["Filesystem Atomicity"]
-        ExitCodes["POSIX Exit Codes<br/>Machine-readable Failure States"]
-        Streams["stdout / stderr Separation"]
-        NoShell["No Platform Shell Dependency<br/>No PowerShell Runtime"]
-
-        SHA -.-> Integrity
-        Atomicity -.-> Atomic
-        ExitCodes -.-> Binary
-        Streams -.-> CLI
-        NoShell -.-> Binary
-    end
+    CLI --> Fetch
+    Config --> Fetch
+    Fetch --> Cache
+    Cache --> Scan
+    Scan --> Rules
+    Rules --> Dedup
+    Dedup --> LLM
+    Env --> LLM
+    LLM --> Overrides
+    Overrides --> Output
+    Output --> Sync
+    Config --> Sync
+    Sync --> Targets
+    CLI --> Doctor
 ```
 
 ### Classification Improvements (v2.0+)
@@ -418,6 +273,7 @@ skills-bank/
 │   └── lib.rs                       # Library root
 ├── Cargo.toml                       # Cargo manifest
 ├── config.json     # User config (repos, sync targets)
+├── lib/                              # Cloned source-repository cache (generated)
 ├── skills-aggregated/               # Output directory (generated)
 │   ├── routing.csv                 # Master routing table
 │   ├── hub-manifests.csv           # Hub manifests registry
