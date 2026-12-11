@@ -162,6 +162,10 @@ fn validate_routing_coverage(root: &Path) -> Result<usize, String> {
             if subhub.starts_with('.') {
                 continue;
             }
+            // Generated skill links can appear as directories on some filesystems.
+            if sub_entry.path().join("SKILL.md").is_file() {
+                continue;
+            }
             if !definition.sub_hubs.contains_key(subhub.as_str()) {
                 return Err(format!("unknown generated sub-hub: {hub}/{subhub}"));
             }
@@ -500,7 +504,7 @@ impl Check for V12RoutingSrcPathCheck {
                     broken.push(format!("{}: empty src_path for {}", file.display(), row.skill_id));
                     continue;
                 }
-                if !Path::new(source).exists() {
+                if !Path::new(source).is_file() {
                     broken.push(format!("{} -> {}", row.skill_id, source));
                 }
             }
@@ -517,7 +521,7 @@ impl Check for V12RoutingSrcPathCheck {
                     description: format!("{} routing source-path problems", broken.len()),
                     location: Some(root.display().to_string()),
                     current: Some(broken.iter().take(8).cloned().collect::<Vec<_>>().join(", ")),
-                    should_be: Some(format!("All {total_paths} src_path entries resolve to existing paths")),
+                    should_be: Some(format!("All {total_paths} src_path entries resolve to existing files")),
                     why: "Broken source paths cause routing to fail when an agent attempts to load a skill".to_string(),
                 }],
                 fix: "Rebuild routing.csv and verify every src_path points to an existing source file".to_string(),
