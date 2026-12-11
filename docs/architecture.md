@@ -1,301 +1,284 @@
 ---
-stepsCompleted:
-  - step-01-init
-  - step-02-context
-  - step-03-starter
-  - step-04-decisions
-  - step-05-patterns
-  - step-06-structure
-  - step-07-validation
-  - step-08-complete
-lastStep: 8
-status: 'complete'
-completedAt: '2026-03-28'
-inputDocuments:
-  - prd.md
-workflowType: 'architecture'
-project_name: 'skills-bank'
-user_name: 'ABDULSAMED'
-date: '2026-03-28'
+workflowType: architecture
+project_name: skills-bank
+document_status: as-built
+last_verified_against_source: 2026-12-11
 ---
 
-# Architecture Decision Document
+# Skills Bank — As-Built Architecture
 
-_This document builds collaboratively through step-by-step discovery. Sections are appended as we work through each architectural decision together._
+> This document describes the architecture implemented in the current source tree, not the original implementation proposal. Where a planned or legacy component remains in the repository but is not part of the active execution path, it is identified as such.
 
-## Project Context Analysis
+## 1. System at a glance
 
-### Requirements Overview
+Skills Bank is a Rust CLI that fetches repositories containing `SKILL.md` files, discovers and classifies those skills, generates a hub/sub-hub routing directory, and synchronizes that output to configured agent-tool directories.
 
-**Functional Requirements:**
-The system must handle the full lifecycle of AI skills-bankment: from fetching repositories (FR1-4) to synchronizing them into agent-accessible paths (FR5-8), and eventually aggregating 1,400+ skills into a performant routing manifest (FR9-12). The architecture must support both interactive TUI usage and strict non-interactive Agent execution (FR17-20).
+The active execution path is centered on:
 
-**Non-Functional Requirements:**
-Extremely aggressive performance targets (50ms startup, 2s aggregation) drive the choice of a multi-threaded Rust core. Security is managed through SHA-256 binary validation and strict file-system boundaries. Portability requires zero-dependency native binaries for Windows, macOS, and Linux.
+- `src/main.rs` — process entry point, environment loading, command dispatch, configuration, and orchestration.
+- `src/components/fetcher.rs` — Git-based repository cache updates.
+- `src/components/aggregator/mod.rs` — skill discovery, metadata parsing, initial deterministic rules, and exact duplicate removal.
+- `src/components/native_pipeline.rs` — classification orchestration, LLM integration, overrides, exclusions, output generation, and native sync.
+- `src/components/llm/` — provider abstraction, provider configuration, classification, relevance panels, caches, semantic deduplication, and cost accounting.
+- `src/utils/atomicity.rs` — file writes, directory merge-copy, and link/junction helpers.
 
-**Scale & Complexity:**
-The project handles massive-scale file processing (>7,900 `SKILL.md` files across 100+ repositories). The Smart Deduplication engine effectively filters out over 4,000 duplicate copies (from localized documentation, cached `.kiro` folders, and redundant plugin clones) down to a canonical set of ~3,600 unique skills with a requirement for sub-second latency. The distribution model (NPM wrapper) adds significant DevOps complexity.
+The core application is the Rust binary. The optional npm package is a launcher/distribution wrapper; it does not implement the aggregation or classification domain logic.
 
-- Primary domain: CLI / Developer Tooling
-- Complexity level: Medium
-- Estimated architectural components: 4 (NPM Wrapper, CLI Engine, Sync/Fetch Module, Aggregation Engine)
+## 2. Runtime and entry points
 
-### Technical Constraints & Dependencies
+### Rust executable
 
-The primary constraint is the elimination of the Node/PowerShell runtime for core logic. The tool must be a standalone native binary. The distribution depends on the NPM registry and GitHub Actions for cross-platform compilation.
+The binary entry point is `src/main.rs`. It uses Tokio's multi-threaded runtime through `#[tokio::main]`, loads `.env` with `dotenvy`, discovers the repository root, and dispatches commands using a manual match on the first command-line argument.
 
-### Cross-Cutting Concerns Identified
+The current command surface includes:
 
-- **Binary Integrity:** Automatic verification of native payloads.
-- **File System Atomicity:** Ensuring `sync`/`fetch` operations are transactional.
-- **Error Reliability:** Standardized POSIX exit codes and stream separation (stdout/stderr) for machine-readability.
+| Command | Implemented behavior |
+|---|---|
+| No command / `run` | Fetch configured repositories when present, aggregate, then sync. |
+| `fetch` | Clone or update configured repositories. |
+| `aggregate` | Discover, classify, and generate routing artifacts from local source directories. |
+| `sync` | Sync the generated output to resolved targets; `--dry-run` previews file changes. |
+| `add-repo <URL>` | Add a repository, fetch it, aggregate that repository, and sync the targeted output. |
+| `list [hub]` | List generated skills using sub-hub catalog files. |
+| `search <query>` | Search generated catalog entries. |
+| `doctor` | Run repository diagnostics. |
+| `release-gate` | Run diagnostics, check the CLI parity checklist, and execute `cargo test`. |
+| `cleanup-legacy` | Remove eligible legacy repository-cache directories after checking repository identity. |
+| `--help` / `--version` | Print command help or the binary version. |
 
-## Starter Template Evaluation
+The interactive `setup`/`init` wizard and `tui` are not operational: the setup function returns an error stating that the wizard is archived, and the TUI command returns an error. The current `main.rs` does not use the Clap parser in `src/cli.rs`; that module and the small `src/app.rs` placeholder are not the active command-dispatch architecture.
 
-### Primary Technology Domain
-**CLI Tool / Systems Tooling** based on project requirements analysis focusing on native performance and zero-dependency distribution.
+### Optional npm launcher
 
-### Starter Options Considered
-*   **Custom Binary Build (Manual):** Lowest overhead, but requires manually building the TUI/Event loop.
-*   **Ratatui Simple Template:** Good for quick TUI apps, but less extensible for multi-threaded background workers.
-*   **Ratatui Component Template (Selected):** Provides advanced state management and a modular component system that cleanly separates CLI parsing from heavy I/O operations.
+The npm package exposes `bin/skills-bank.js` and declares optional platform packages for Windows x64, macOS x64/arm64, and Linux x64.
 
-### Selected Starter: `ratatui/templates` (Component Architecture)
+The launcher:
+1. Uses `SKILL_MANAGE_BIN` when it points to an existing binary.
+2. Otherwise looks for the platform-specific optional package.
+3. Otherwise checks local `target/release` and `target/debug` binaries under the current working directory.
+4. If an expected SHA-256 is supplied through `SKILL_MANAGE_EXPECTED_SHA256` or a `.sha256` sidecar exists, verifies it before execution.
+5. Starts the native binary with inherited stdio and propagates its exit status.
 
-**Rationale for Selection:**
-The Component template offers the most modular architecture for our phased roadmap. It future-proofs the transition from a pure CLI to a rich Terminal UI by separating rendering from the core event loop. This ensures the 1,500-file aggregation logic won't block the UI thread.
+The checksum check is conditional: the wrapper does not require an expected hash to exist before launching a binary. Node.js is required for this npm launcher; it is not the runtime for the Rust aggregation engine.
 
-**Initialization Command:**
+## 3. High-level data flow
 
-```bash
-# Required: cargo install cargo-generate
-cargo generate ratatui/templates --name skills-bank --template component
+```mermaid
+flowchart TD
+    Config["config.json"] --> Dispatch["Rust CLI: src/main.rs"]
+    Env[".env / process environment"] --> Dispatch
+
+    Dispatch --> Fetch["Fetcher"]
+    Fetch --> Git["Git CLI"]
+    Git --> Cache["lib/ repository cache"]
+
+    Cache --> Aggregate["Aggregator"]
+    Local["src/ skill files"] --> Aggregate
+    Aggregate --> Parse["Parse SKILL.md metadata"]
+    Parse --> Rules["Deterministic rules and exclusions"]
+    Rules --> Exact["Exact duplicate removal"]
+
+    Exact --> Pipeline["Native classification pipeline"]
+    Pipeline --> Dedup["Optional semantic deduplication"]
+    Dedup --> LLM["LLM provider rotation / classification"]
+    LLM --> Overrides["Manual overrides, hard exclusions,
+persisted routing, validation"]
+    Overrides --> Output["skills-aggregated/"]
+    Output --> Sync["Native sync"]
+    Config --> Sync
+    Sync --> Targets["Configured agent-tool directories"]
+
+    Dispatch --> Doctor["Diagnostics / release gate"]
 ```
 
-**Architectural Decisions Provided by Starter:**
+The `fetch` step is optional when no repositories are configured. The `aggregate` command works from local `src/` and `lib/` directories; it does not itself fetch remote repositories.
 
-**Language & Runtime:**
-Rust 1.90.0 (released 2025-09-18) with asynchronous event handling provided by `tokio`, ensuring high concurrency for network operations during `fetch`.
+## 4. Configuration and repository acquisition
 
-**CLI Setup:**
-Uses `clap` (derive) with a dedicated `lib/cli.rs` module, allowing for complex subcommands like `sync` and `aggregate` to be added with minimal friction.
+### Configuration inputs
 
-**Build Tooling & Optimization:**
-Standard Rust `cargo` build system. Includes pre-configured `dist` profile for release builds.
+The root `config.json` supplies the repository list and sync configuration. Its configuration model includes:
 
-**Error Handling:**
-Utilizes `anyhow` for top-level binary error wrapping and `thiserror` for library-level modules, ensuring descriptive error reporting (FR16).
+- Repository name, URL, and optional branch.
+- Repository root and workspace root.
+- Selected tool keys and local/global/both sync scope.
+- Optional explicit sync target paths.
+- Category exclusions.
+- Optional sync configuration.
 
-**Code Organization:**
-Separates core "Components" (like the Synchronizer and Aggregator) into modular units that can be tested independently.
+The CLI loads `.env` from the process working directory at startup. LLM provider credentials and runtime controls are read from environment variables by the LLM configuration modules.
 
-**Development Experience:**
-Includes pre-configured testing infrastructure and logging via `tracing` to a `debug.log`, preventing stdout corruption during interactive usage.
+### Fetcher
 
-**Note:** Project initialization using this command should be the primary story for the implementation phase.
+The fetcher uses the external `git` executable through Tokio's process API. Repositories are cached under `lib/<repository-name>`.
 
-## Core Architectural Decisions
+- New repositories are cloned with depth 1, one branch, and tags disabled.
+- Existing repositories are checked with `git fetch` and compared using `HEAD` and `FETCH_HEAD`.
+- Updates use fast-forward-only pulls.
+- If an update/pull path fails, the implementation attempts to remove the cached directory and shallow-clone it again.
+- A semaphore limits concurrent repository fetch tasks to four.
 
-### Decision Priority Analysis
+Individual repository failures are logged as warnings inside the fetch task; the task records the failure but does not currently propagate that repository error as a top-level fetch failure. Therefore, a run can continue with an incomplete local cache. Consumers should not interpret the final progress message alone as proof that every repository was fetched successfully.
 
-**Critical Decisions (Block Implementation):**
-- **Architecture Base:** Rust 2024 Edition with `tokio` for async I/O.
-- **Distribution:** NPM wrapper with `optionalDependencies` for platform-specific binary orchestration.
-- **State Storage:** Simple flat-file (JSON/CSV) architecture to maximize portability and hackability.
+## 5. Skill discovery and metadata parsing
 
-**Important Decisions (Shape Architecture):**
-- **Concurrency:** `rayon` for data-parallel task execution in the aggregation engine.
-- **CLI Protocol:** Hybrid output (Human-friendly text by default, `--json` for machine-readability).
-- **Security:** Binary checksum verification (SHA-256) performed by the JS wrapper before execution.
-- **LLM Proxying:** Support for proxying OpenAI-compatible endpoints to enable automated provider failover and rotation (FreeLLMAPI).
+The aggregator scans the existing `src/` and `lib/` directories recursively for files named `SKILL.md`. It sorts discovered paths to make traversal order deterministic and uses Rayon to parse and process the discovered files in parallel.
 
-**Deferred Decisions (Post-MVP):**
-- **TUI Implementation:** Deferred to Phase 3; the modular Component architecture ensures this won't require a rewrite of core logic.
-- **Enhanced Caching:** Postponed until users report performance bottlenecks with large numbers of remote repositories.
+For each skill file, it:
+- Parses YAML frontmatter when possible.
+- Falls back to a lightweight YAML-like key/value extractor when full YAML parsing is unavailable.
+- Derives a fallback name from the containing directory when `name` is absent.
+- Derives a fallback description from the first useful body heading or line when `description` is absent.
+- Reads `triggers`, or `tags` when `triggers` is absent.
+- Retains up to the first 1,500 characters of the body for later LLM input.
 
-### Data Architecture
-We will utilize **Flat File state management** using standard Rust crates like `serde_json` and `csv`.
-- **Primary data:** `config.json` (Source of truth for skill repositories).
-- **Output data:** `hub-manifests.csv` (The central routing table).
-- **Rationale:** This ensures the tool remains zero-config and human-editable. Performance is maintained through parallel file scanning via `rayon`.
+The initial deterministic rule pass runs during aggregation. Files rejected by the rule/policy function are omitted. After parsing, exact duplicate removal keeps the first encountered skill for each case-insensitive name and each non-empty, trimmed, case-insensitive description.
 
-### Authentication & Security
-- **Binary Integrity:** The NPM JavaScript shim will perform a **SHA-256 checksum verification** of the native binary.
-- **Verification Gate:** Verification happens at the "invoker" level, ensuring that if a binary is corrupted during download or tampered with locally, it never executes.
+This exact duplicate stage is distinct from the optional semantic duplicate stage described below.
 
-### API & Communication Patterns
-- **User Interface:** Standard CLI using `clap` v4.6.0.
-- **Machine Interface:** Every command supports a `--json` flag to emit structured, schema-validated JSON to `stdout`.
-- **Error Handling:** Standardized POSIX exit codes (0 for success, non-zero for specific failure states) with all error logs directed to `stderr`.
-- **LLM Proxy Protocol**: Configured via `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_API_URL` to route semantic requests. The client dynamically accepts both JSON string responses and serialized JSON objects to handle differing provider output shapes robustly.
+## 6. Classification and policy pipeline
 
-### Infrastructure & Deployment
-- **Build Matrix:** GitHub Actions will target the following platforms:
-  - `x86_64-pc-windows-msvc`
-  - `x86_64-apple-darwin`
-  - `aarch64-apple-darwin`
-  - `x86_64-unknown-linux-musl` (Statically linked for maximum Linux portability).
-- **Release Tooling:** **`cargo-dist`** v0.31.0 for automated artifact generation and GitHub Release creation.
-- **Registry:** Public NPM registry under the `skills-bank` namespace.
+The native pipeline coordinates classification and output preparation. The current high-level order is:
 
-### C Toolchain & Compilation Requirements
+1. Load existing routing assignments and manual overrides.
+2. Run the aggregator to discover and initially route skills.
+3. If enabled, run the LLM classification path. The LLM path performs optional semantic deduplication before classifying the remaining skills.
+4. Apply explicit manual overrides.
+5. Apply hard-coded exclusions.
+6. Reuse persisted routing for skills whose current score is below the configured decision boundary in the implementation.
+7. Normalize and validate hub/sub-hub assignments.
+8. Remove excluded skills, sort the remaining skills, and generate output artifacts.
 
-To build and compile host build scripts and dependencies (e.g., `quote`, `serde_core`, `aws-lc-rs`) on machines without a system C compiler/linker (`cc`, `gcc`, or `clang`), the project utilizes a zero-dependency, self-contained toolchain setup:
+### Deterministic rules
 
-- **Bundled Compiler:** Zig `0.13.0` is bundled locally (`zig-linux-x86_64-0.13.0/`).
-- **Compiler Wrapper:** A custom bash wrapper `cc-wrapper` in the workspace root translates standard compiler/linker arguments (such as cross-compilation target triples) and invokes `zig cc`.
-- **Cargo Configuration:** A project-level `.cargo/config.toml` configures Cargo to use `cc-wrapper` for both host and target linking and overrides the C compiler (`CC`) environment variable:
-  ```toml
-  [target.x86_64-unknown-linux-gnu]
-  linker = "skills-bank/cc-wrapper"
+The hub registry, keyword rules, path inference, conflict handling, and routing scores are implemented in `src/components/aggregator/rules.rs`. Their detailed behavior is documented in [CLASSIFICATION.md](./CLASSIFICATION.md).
 
-  [host]
-  linker = "skills-bank/cc-wrapper"
+A rule score is an internal routing signal. It is not a calibrated probability and should not be interpreted as a percentage chance that an assignment is correct.
 
-  [env]
-  CC = { value = "skills-bank/cc-wrapper", force = true }
-  ```
-- **Rationale:** This ensures the project has 100% deterministic, out-of-the-box build reproducibility on minimal or raw Linux/Fedora environments, completely bypassing the need for root-level compiler package installations (`sudo dnf install gcc`).
+### LLM classification
 
-## Implementation Patterns & Consistency Rules
+LLM classification is enabled by default and can be disabled with `LLM_ENABLED=false`. Skills with a deterministic score of 100 bypass the LLM classification request. Other eligible skills can be refined by the LLM unless a usable cached result is available.
 
-### Pattern Categories Defined
+The LLM subsystem uses a provider trait and configured provider implementations. Provider configuration is resolved from `LLM_PROVIDER` or `GV_PROVIDER_PRIMARY`, credentials, and provider-specific settings. The pipeline can compose a provider rotation from configured fallbacks; proxy providers such as `freellmapi` and `custom` are treated differently from direct providers.
 
-**Critical Conflict Points Identified:**
-6 primary areas where AI agents could make different choices have been standardized for consistency.
+The current relevance-panel implementation evaluates candidate hubs and then candidate sub-hubs. It strictly parses panel results and can abstain rather than forcing an arbitrary winner. If LLM setup or classification fails, the native pipeline reapplies deterministic rules to skills whose score is below 100.
 
-### Naming Patterns
-- **Rust Code:** Strictly follow `rustfmt` standard: `snake_case` for functions/variables, `PascalCase` for Types/Traits/Structs.
-- **File Naming:** `snake_case.rs`.
-- **CLI Arguments:** `kebab-case` for flags and subcommands (e.g., `skills-bank sync --dry-run`).
-- **Data Exchange:** `camelCase` for JSON field keys to maintain compatibility with the NPM/NodeJS ecosystem.
+### Semantic deduplication
 
-### Structure Patterns
-- **Project Organization:**
-  - `lib/cli.rs`: Command-line argument parsing and routing.
-  - `lib/app.rs`: Main application state management.
-  - `lib/components/`: Modular logic blocks (e.g., `fetcher.rs`, `syncer.rs`, `aggregator.rs`).
-  - `tests/`: Integration tests that exercise the CLI as a whole.
-  - In-file `#[cfg(test)]` blocks for unit testing specific logic.
+Semantic deduplication is a separate, optional pass inside the LLM path and runs before classification requests. It:
+- Restricts candidate pairs to skills already sharing a hub and sub-hub.
+- Uses token Jaccard overlap to bound the candidate set.
+- Caps the number of candidate pairs.
+- Requests explicit duplicate verdicts from the provider.
+- Removes a later skill only when the verdict explicitly says duplicate and reaches the configured probability threshold.
+- Keeps both skills on uncertainty, unsupported provider behavior, or an invalid response.
 
-### Format Patterns
-- **API Response Formats:**
-  - All machine-readable output must follow a tagged-envelope structure:
-    ```json
-    {
-      "type": "Success | Error | Progress",
-      "command": "fetch",
-      "payload": { ... }
-    }
-    ```
-- **Data Exchange Formats:**
-  - Use ISO 8601 strings for date/time representations.
-  - Use `null` for missing values; do not use sentinel values or empty strings.
+The exact and semantic deduplication mechanisms, thresholds, and environment variables are described in [CLASSIFICATION.md](./CLASSIFICATION.md).
 
-### Communication Patterns
-- **Event System Patterns:**
-  - Use `tokio::sync::mpsc` channels for communication between long-running workers (fetching/aggregation) and the TUI/CLI reporting layer.
-- **State Management Patterns:**
-  - The `App` struct is the source of truth, modified through explicit update methods to maintain thread safety.
+### Manual overrides, exclusions, and persisted routing
 
-### Process Patterns
-- **Error Handling Patterns:**
-  - **Enforcement:** All fallible I/O operations MUST use `.context()` from the `anyhow` crate to provide meaningful error traces.
-  - Use `thiserror` to define domain-specific error types (e.g., `StorageError`, `NetworkError`).
-- **Loading State Patterns:**
-  - CLI usage should output a bounded progress bar for `fetch` operations and a spinner for `aggregate` processing.
+Manual overrides are loaded from the first available file among:
+- `config/manual_overrides.csv`
+- `manual_overrides.csv`
 
-### Enforcement Guidelines
-**All AI Agents MUST:**
-- Run `cargo clippy` and `cargo fmt` before proposing any changes.
-- Ensure all logic is isolated from platform-specific shell spawning (no `pwsh` calls).
-- Use the **Atomic Write Pattern**: Write to `.tmp` files and perform a `std::fs::rename` for all local state updates to prevent corruption.
+Overrides can match by skill ID or normalized source path and are applied after LLM classification.
 
-### Pattern Examples
+Hard-coded exclusions are applied after manual overrides. Existing routing CSVs are loaded before classification; the pipeline can reuse a previous assignment for low-scored skills. These are separate precedence mechanisms and should not be conflated with the deterministic rule engine.
 
-**Good Examples:**
-`anyhow::bail!("Failed to shallow clone repository: {}", repo_url);`
+## 7. Generated output model
 
-**Anti-Patterns:**
-`panic!("Repo missing");` or `std::process::Command::new("pwsh").arg("git shallow clone...");`
+The native pipeline writes the generated routing tree under `skills-aggregated/`. The directory is removed and recreated at the start of artifact generation; the output tree is therefore not published as one atomic directory transaction.
 
-## Project Structure & Boundaries
+The generated structure includes:
 
+- `AGENTS.md` — dynamic master router listing the generated hubs.
+- `<hub>/SKILL.md` — a hub router that directs consumers to sub-hub routing files.
+- `<hub>/<sub-hub>/routing.csv` — routing rows containing `skill_id`, description, and source path.
+- `skills-catalog.csv` — catalog metadata for sub-hubs where generated.
+- `skills-index.json` and `skills-manifest.json` — per-sub-hub indexes and manifests.
+- `subhub-index.json` — generated index of hubs, sub-hubs, counts, and paths.
+- `.skill-lock.json` — generation metadata, repository information, exclusions, and review-band metadata.
+- `review-band.json` — skills within the configured score band for review.
+- Skill-directory links under each sub-hub, where link creation succeeds.
 
-### Architectural Boundaries
+Some optional/legacy outputs are not part of the standard CLI aggregate path. For example, the global `hub-manifests.csv` writer is called only when the caller requests it; the current `run_aggregate_native` path passes `write_global_csv = false`.
 
-**The NPM Barrier:**
-- The `package.json` and `bin/*.js` act as the **Distribution Boundary**. No domain logic exists in Javascript; its only job is to locate, verify, and spawn the native Rust binary.
+The generated `skills-aggregated/AGENTS.md` is a runtime output. It is distinct from the repository's checked-in root `AGENTS.md`.
 
-**The IO Boundary:**
-- All platform-specific filesystem quirks (Windows Junctions vs. Unix Symlinks) are encapsulated within `lib/utils/atomicity.rs`. The rest of the app interacts with a high-level `AtomicWrite` trait.
+## 8. Synchronization and filesystem behavior
 
-**The Data Boundary:**
-- The `Fetcher` (Network) and `Aggregator` (Local FS) are completely decoupled. They communicate via the `App` state in `lib/app.rs`, ensuring that network failures don't impact local diagnostic runs.
+### Target resolution
 
-### Requirements to Structure Mapping
+Sync targets are assembled from:
+1. Explicit `sync.targets` paths in `config.json`.
+2. Tool-specific default paths derived from `tools` and `sync_scope`.
 
-| Feature Set | Primary Location | Key Pattern |
-| :--- | :--- | :--- |
-| **Repo Management** | `lib/components/fetcher.rs` | Async `tokio` streams |
-| **Skill Aggregation** | `lib/components/aggregator.rs` | Parallel `rayon` iterators |
-| **Diagnostics** | `lib/components/diagnostics.rs` | Strict schema validation |
-| **Atomic Updates** | `lib/utils/atomicity.rs` | Temp-file rename pattern |
-| **CLI / TUI Surface** | `lib/cli.rs` & `lib/main.rs` | `clap` + internal event loop |
+The current tool map includes Claude, Hermes, the generic `.agents/skills` location, Cursor, Antigravity, Copilot, Windsurf, and OpenCode. Paths inside the Skills Bank repository are filtered out to avoid recursively syncing the generated output into itself. Duplicate target paths are removed.
 
-### Integration Points
+### Auto sync strategy
 
-**Internal Communication:**
-The CLI entrypoint routes subcommands from `cli.rs` to the `App` in `app.rs`. The `App` spawns component tasks using an `mpsc` channel for unified reporting.
+The current CLI uses `NativeSyncMode::Auto`. For each target, the sync implementation attempts to synchronize the generated directory contents using links for directories and copies for files. If link synchronization fails, it falls back to a non-destructive merge copy.
 
-**External Integrations:**
-The only external dependency is the GitHub API / Git protocol for repository fetching.
+The copy helper stages a temporary copy, then merges the staged content into the destination. Existing destination files not overwritten by matching source paths are preserved. Link and junction creation use temporary paths and rename operations where supported.
 
-**Data Flow:**
-`config.json` → `Fetcher` → `lib/` directory → `Aggregator` → `hub-manifests.csv`.
+### Atomicity limits
 
-## Architecture Validation Results
+Do not describe the whole sync or pipeline as transactional:
 
-### Coherence Validation ✅
-- **Decision Compatibility:** All core technologies (Rust 1.90, Tokio 1.50, Rayon 1.11) are fully compatible and represent the leading edge of systems engineering in 2025/2026.
-- **Pattern Consistency:** Established a "best-of-all-worlds" naming convention (Snake for Code, Camel for JSON, Kebab for CLI).
-- **Structure Alignment:** The `lib/components/` modularity directly mirrors the FR categories in the PRD, facilitating parallel development by multiple AI agents.
+- Individual file writes attempt a temporary-file-and-persist operation, but fall back to direct writes if temporary creation or persistence fails.
+- Directory sync uses a temporary copy followed by a merge; it does not atomically replace the entire destination tree.
+- Targets are processed sequentially, one at a time.
+- A failure on a later target does not roll back earlier targets.
+- Aggregation removes the previous output directory before generating the replacement tree.
 
-### Requirements Coverage Validation ✅
-- **Functional Requirements Coverage:** Every FR group has a dedicated implementation module in the proposed project tree.
-- **Non-Functional Requirements Coverage:**
-  - **Performance:** Addressed by `rayon` and native compilation.
-  - **Security:** Addressed by the JS-side SHA-256 verification gate.
-  - **Reliability:** Addressed by the mandatory Atomic Write Pattern.
+The implementation therefore provides useful per-operation staging and link-safety behavior, not a single all-or-nothing transaction across aggregation and all sync targets.
 
-### Implementation Readiness Validation ✅
-- **Decision Completeness:** All critical and important decisions are documented with specific versions and rationale.
-- **Structure Completeness:** A complete project tree has been defined, removing any ambiguity about where code should live.
-- **Pattern Completeness:** All 6 major conflict points for AI agents have been addressed for consistency.
+## 9. Diagnostics and release checks
 
-### Gap Analysis Results
-- **Priority (Minor):** Final JSON schemas for each command payload will be refined during implementation.
-- **Confidence Level:** **HIGH** - The architecture is specific, versioned, and explicitly anti-fragile.
-- **Key Strengths:** Zero-dependency distribution via NPX and ultra-high-performance multi-threaded aggregation.
+The `doctor` command runs the checks registered by `src/components/diagnostics.rs`. The diagnostics inspect configuration, cache/output presence, schemas, routing structures, and related repository conditions.
 
-### Architecture Completeness Checklist
-- [x] Project context thoroughly analyzed
-- [x] Scale and complexity assessed
-- [x] Technical constraints identified
-- [x] Cross-cutting concerns mapped
-- [x] Critical decisions documented with versions
-- [x] Technology stack fully specified
-- [x] Naming conventions established
-- [x] Complete directory structure defined
-- [x] Requirements to structure mapping complete
+The `release-gate` command:
+1. Runs diagnostics and requires a health score of 100.
+2. Requires `docs/cli-parity-checklist.md`.
+3. Fails if the checklist contains unchecked `- [ ]` items.
+4. Runs `cargo test`.
 
-### Architecture Readiness Assessment
-**Overall Status:** READY FOR IMPLEMENTATION
+This is a local command-level gate. Its presence does not by itself establish that a release workflow or deployment pipeline has run successfully.
 
-### Implementation Handoff
+## 10. Module map
 
-**AI Agent Guidelines:**
-- Follow all architectural decisions exactly as documented.
-- Use implementation patterns consistently across all components.
-- Respect project structure and architectural boundaries.
-- **First Implementation Priority:** Initialize the workspace using `cargo generate ratatui/templates --name skills-bank --template component`.
+| Area | Source location | Responsibility |
+|---|---|---|
+| Process entry and orchestration | `src/main.rs` | Environment loading, command dispatch, configuration, full pipeline, target resolution. |
+| Repository manifest | `src/components/manifest.rs` | Deserialize, deduplicate, and validate repository definitions. |
+| Repository fetching | `src/components/fetcher.rs` | Shallow Git clone/update into `lib/`. |
+| Skill parsing and initial rules | `src/components/aggregator/` | Discover `SKILL.md`, parse metadata, apply deterministic rules, exact dedup. |
+| Pipeline orchestration | `src/components/native_pipeline.rs` | LLM integration, overrides, exclusions, persisted routing, artifact generation, sync. |
+| LLM subsystem | `src/components/llm/` | Provider contract, configuration, cache, relevance panels, semantic dedup, cost accounting. |
+| Legacy per-skill sync component | `src/components/syncer.rs` | Older source-`src/` discovery and per-skill sync API; not the active CLI's native-output sync path. |
+| Filesystem helpers | `src/utils/atomicity.rs` | Atomic-ish file writes, merge-copy, symlink/junction creation and checks. |
+| Diagnostics | `src/components/diagnostics.rs` | Repository health checks. |
+| npm launcher | `bin/skills-bank.js` | Resolve and launch the Rust binary; optional SHA-256 verification. |
+
+## 11. Build and operational constraints
+
+- The Rust package declares Edition 2021. `Cargo.toml` does not declare a minimum supported Rust version.
+- Fetching requires the external `git` executable.
+- The npm launcher requires Node.js and a matching optional platform binary package, or a locally built binary.
+- The checked-in `.cargo/config.toml` currently contains absolute linker and `CC` paths under the maintainer's filesystem. A different machine must adjust or replace this configuration before relying on a local Cargo build.
+- LLM classification requires a usable provider configuration and credentials, unless classification is disabled or a compatible cache path avoids the request.
+- LLM provider endpoints and model behavior are external dependencies; the Rust code controls request construction and fallback behavior but does not control provider availability.
+
+## 12. Historical design decisions versus current implementation
+
+The earlier architecture proposal described a Ratatui component-template application, Clap-driven command parsing, a fully transactional sync model, a bundled Zig toolchain, and a cross-platform release matrix.
+
+Those statements should not be read as descriptions of the current runtime:
+
+- The interactive TUI is archived.
+- The active CLI dispatch is implemented manually in `src/main.rs`; `src/cli.rs` is not used by that entry point.
+- Sync is sequential and merge-oriented, not a transaction across all destinations.
+- The checked-in Cargo linker configuration references an absolute local path; the repository does not provide a portable, self-contained Zig toolchain at that configured path.
+- `package.json` declares optional platform packages, but this document does not claim that a complete release workflow or every platform artifact has been validated.
+
+For classification-specific rules and configuration, see [CLASSIFICATION.md](./CLASSIFICATION.md). For user-facing commands and setup caveats, see the [README](../README.md).
