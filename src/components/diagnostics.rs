@@ -1,4 +1,4 @@
-use crate::components::aggregator::rules::{CSV_COLUMNS, VALID_HUBS};
+use crate::components::aggregator::rules::{SUB_HUB_DEFINITIONS, VALID_HUBS};
 use crate::components::manifest::RepoManifest;
 use crate::components::CommandResult;
 use crate::error::SkillManageError;
@@ -7,7 +7,8 @@ use minijinja::{context, Environment};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DiagnosticIssue {
@@ -36,6 +37,245 @@ pub trait Check: Sync + Send {
     fn name(&self) -> &str;
     fn run(&self) -> DiagnosticStatus;
 }
+
+fn generated_root() -> &'static Path {
+    Path::new("skills-aggregated")
+}
+
+fn routing_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    if !root.is_dir() {
+        return Err(format!("generated output directory is missing: {}", root.display()));
+    }
+    let mut files = Vec::new();
+    for entry in WalkDir::new(root) {
+        let entry = entry.map_err(|error| format!("failed to scan {}: {error}", root.display()))?;
+        if entry.file_type().is_file() && entry.file_name() == "routing.csv" {
+            files.push(entry.path().to_path_buf());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn validate_routing_csv(path: &Path) -> Result<usize, String> {
+    let mut reader = csv::Reader::from_path(path)
+        .map_err(|error| format!("cannot open CSV: {error}"))?;
+    let headers = reader.headers()
+        .map_err(|error| format!("cannot read CSV header: {error}"))?;
+    let expected = ["skill_id", "description", "src_path"];
+    let actual_headers = headers.iter().collect::<Vec<_>>();
+    if actual_headers.len() != expected.len()
+        || expected.iter().enumerate().any(|(index, expected)| actual_headers[index] != *expected)
+    {
+        return Err(format!(
+            "expected headers {:?}, found {:?}",
+            expected,
+            actual_headers
+        ));
+    }
+
+    let mut rows = 0usize;
+    for record in reader.records() {
+        let record = record.map_err(|error| format!("invalid CSV record: {error}"))?;
+        if record.get(0).unwrap_or_default().trim().is_empty() {
+            return Err(format!("row {} has an empty skill_id", rows + 2));
+        }
+        if record.get(2).unwrap_or_default().trim().is_empty() {
+            return Err(format!("row {} has an empty src_path", rows + 2));
+        }
+        rows += 1;
+    }
+    Ok(rows)
+}
+
+fn validate_master_router(root: &Path) -> Result<(), String> {
+    let path = root.join("AGENTS.md");
+    let content = fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    for required in [
+        "# Skills Bank Master Router",
+        "## Skill Hubs",
+        "## How To Use",
+        "## Anti-Hallucination Guardrails",
+    ] {
+        if !content.contains(required) {
+            return Err(format!("{} is missing required section: {required}", path.display()));
+        }
+    }
+
+    let mut hubs = Vec::new();
+    let entries = fs::read_dir(root)
+        .map_err(|error| format!("cannot read {}: {error}", root.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("cannot read hub entry: {error}"))?;
+        if !entry.file_type().map_err(|error| error.to_string())?.is_dir() {
+            continue;
+        }
+        let hub = entry.file_name().to_string_lossy().to_string();
+        if hub.starts_with('.') {
+            continue;
+        }
+        if !VALID_HUBS.contains(&hub.as_str()) {
+            return Err(format!("generated output contains unknown hub directory: {hub}"));
+        }
+        let hub_router_path = entry.path().join("SKILL.md");
+        if !hub_router_path.is_file() {
+            return Err(format!("hub router is missing: {hub}/SKILL.md"));
+        }
+        let hub_router = fs::read_to_string(&hub_router_path)
+            .map_err(|error| format!("cannot read {}: {error}", hub_router_path.display()))?;
+        for required in [format!("# {hub} Hub"), "## Sub-Hubs".to_string(), "## How To Use".to_string()] {
+            if !hub_router.contains(&required) {
+                return Err(format!("{} is missing required section: {required}", hub_router_path.display()));
+            }
+        }
+
+        let mut linked_subhubs = 0usize;
+        for sub_entry in fs::read_dir(entry.path())
+            .map_err(|error| format!("cannot read generated hub {hub}: {error}"))? {
+            let sub_entry = sub_entry.map_err(|error| format!("cannot read sub-hub entry: {error}"))?;
+            if !sub_entry.file_type().map_err(|error| error.to_string())?.is_dir() {
+                continue;
+            }
+            let subhub = sub_entry.file_name().to_string_lossy().to_string();
+            if subhub.starts_with('.') || sub_entry.path().join("SKILL.md").is_file() {
+                continue;
+            }
+            if !sub_entry.path().join("routing.csv").is_file() {
+                continue;
+            }
+            let expected_subhub_row = format!("| {subhub} |");
+            if !hub_router.lines().any(|line| line.trim_start().starts_with(&expected_subhub_row)
+                && line.contains(&format!("{subhub}/routing.csv"))) {
+                return Err(format!("hub router {hub}/SKILL.md does not link generated sub-hub: {subhub}"));
+            }
+            linked_subhubs += 1;
+        }
+        if linked_subhubs == 0 {
+            return Err(format!("hub router {hub}/SKILL.md does not link any generated sub-hubs"));
+        }
+
+        let expected_row = format!("| {hub} |");
+        if !content.lines().any(|line| line.trim_start().starts_with(&expected_row)
+            && line.contains(&format!("{hub}/SKILL.md"))) {
+            return Err(format!("master router does not link generated hub: {hub}"));
+        }
+        hubs.push(hub);
+    }
+    if hubs.is_empty() {
+        return Err("no generated hub directories were found".to_string());
+    }
+    Ok(())
+}
+
+fn validate_routing_coverage(root: &Path) -> Result<usize, String> {
+    if !root.is_dir() {
+        return Err(format!("generated output directory is missing: {}", root.display()));
+    }
+    let mut hub_count = 0usize;
+    let mut subhub_count = 0usize;
+    let entries = fs::read_dir(root)
+        .map_err(|error| format!("cannot read {}: {error}", root.display()))?;
+
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("cannot read hub entry: {error}"))?;
+        if !entry.file_type().map_err(|error| error.to_string())?.is_dir() {
+            continue;
+        }
+        let hub = entry.file_name().to_string_lossy().to_string();
+        if hub.starts_with('.') {
+            continue;
+        }
+        let definition = SUB_HUB_DEFINITIONS.get(hub.as_str())
+            .ok_or_else(|| format!("unknown generated hub: {hub}"))?;
+        hub_count += 1;
+
+        for sub_entry in fs::read_dir(entry.path())
+            .map_err(|error| format!("cannot read hub {hub}: {error}"))? {
+            let sub_entry = sub_entry.map_err(|error| format!("cannot read sub-hub entry: {error}"))?;
+            if !sub_entry.file_type().map_err(|error| error.to_string())?.is_dir() {
+                continue;
+            }
+            let subhub = sub_entry.file_name().to_string_lossy().to_string();
+            if subhub.starts_with('.') {
+                continue;
+            }
+            // Generated skill links can appear as directories on some filesystems.
+            if sub_entry.path().join("SKILL.md").is_file() {
+                continue;
+            }
+            if !definition.sub_hubs.contains_key(subhub.as_str()) {
+                return Err(format!("unknown generated sub-hub: {hub}/{subhub}"));
+            }
+            if !sub_entry.path().join("routing.csv").is_file() {
+                return Err(format!("routing.csv is missing: {hub}/{subhub}/routing.csv"));
+            }
+            subhub_count += 1;
+        }
+    }
+
+    if hub_count == 0 || subhub_count == 0 {
+        return Err("generated output contains no hub/sub-hub routing directories".to_string());
+    }
+    Ok(subhub_count)
+}
+
+fn validate_subhub_index(root: &Path) -> Result<(), String> {
+    let index_path = root.join("subhub-index.json");
+    let content = fs::read_to_string(&index_path)
+        .map_err(|error| format!("cannot read {}: {error}", index_path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|error| format!("invalid JSON in {}: {error}", index_path.display()))?;
+    let entries = value.get("subhubs").and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "subhub-index.json must contain a subhubs array".to_string())?;
+    if entries.is_empty() {
+        return Err("subhub-index.json contains no sub-hub entries".to_string());
+    }
+
+    let mut indexed = std::collections::HashSet::new();
+    for entry in entries {
+        let hub = entry.get("hub").and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "subhub-index entry is missing hub".to_string())?;
+        let subhub = entry.get("sub_hub").and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "subhub-index entry is missing sub_hub".to_string())?;
+        let path = entry.get("path").and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("subhub-index entry {hub}/{subhub} is missing path"))?;
+        let count = entry.get("skills_count").and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| format!("subhub-index entry {hub}/{subhub} has invalid skills_count"))?;
+
+        let definition = SUB_HUB_DEFINITIONS.get(hub)
+            .ok_or_else(|| format!("subhub-index contains unknown hub: {hub}"))?;
+        if !definition.sub_hubs.contains_key(subhub) {
+            return Err(format!("subhub-index contains unknown sub-hub: {hub}/{subhub}"));
+        }
+        let expected_path = format!("{hub}/{subhub}");
+        if path != expected_path {
+            return Err(format!("subhub-index path mismatch for {hub}/{subhub}: {path}"));
+        }
+        if !indexed.insert(expected_path.clone()) {
+            return Err(format!("duplicate subhub-index entry: {expected_path}"));
+        }
+
+        let routing_path = root.join(&expected_path).join("routing.csv");
+        let actual_count = validate_routing_csv(&routing_path)
+            .map_err(|error| format!("{expected_path}/routing.csv: {error}"))?;
+        if count as usize != actual_count {
+            return Err(format!(
+                "skill count mismatch for {expected_path}: index says {count}, routing.csv has {actual_count}"
+            ));
+        }
+    }
+
+    let actual_files = routing_files(root)?.into_iter().collect::<std::collections::HashSet<_>>();
+    let indexed_files = indexed.into_iter()
+        .map(|path| root.join(path).join("routing.csv"))
+        .collect::<std::collections::HashSet<_>>();
+    if actual_files != indexed_files {
+        return Err("subhub-index.json does not match the generated routing.csv directory set".to_string());
+    }
+    Ok(())
+}
+
 
 // 1. Manifest Exists Check
 struct ManifestExistsCheck;
@@ -99,96 +339,56 @@ impl Check for SourceDirCheck {
     }
 }
 
-// 3. CSV Schema Check
+// 3. Validate the routing.csv files emitted by the native aggregation pipeline.
 struct CsvSchemaCheck;
 impl Check for CsvSchemaCheck {
     fn name(&self) -> &str {
-        "Aggregated Manifest (hub-manifests.csv) Schema"
+        "Generated routing.csv Schema"
     }
-    fn run(&self) -> DiagnosticStatus {
-        let path = Path::new("hub-manifests.csv");
-        if !path.exists() {
-            return DiagnosticStatus::Warn {
-                issues: vec![DiagnosticIssue {
-                    description: "hub-manifests.csv not found".to_string(),
-                    location: None,
-                    current: None,
-                    should_be: Some("hub-manifests.csv in root".to_string()),
-                    why: "This file is the primary routing table for agents".to_string(),
-                }],
-                fix: "Run 'aggregate' to generate the routing table".to_string(),
-            };
-        }
 
-        let mut rdr = match csv::Reader::from_path(path) {
-            Ok(r) => r,
-            Err(e) => {
+    fn run(&self) -> DiagnosticStatus {
+        let root = generated_root();
+        let files = match routing_files(root) {
+            Ok(files) => files,
+            Err(error) => {
                 return DiagnosticStatus::Fail {
                     issues: vec![DiagnosticIssue {
-                        description: format!("Failed to open CSV: {}", e),
-                        location: Some("hub-manifests.csv".to_string()),
+                        description: error,
+                        location: Some(root.display().to_string()),
                         current: None,
-                        should_be: None,
-                        why: "CSV must be readable to validate its schema".to_string(),
+                        should_be: Some("Readable generated output tree".to_string()),
+                        why: "Routing validation must not silently skip inaccessible output paths".to_string(),
                     }],
-                    fix: "Check file permissions or if the file is corrupted".to_string(),
-                }
+                    fix: "Check output directory permissions and rerun aggregate".to_string(),
+                };
             }
         };
-
-        let mut issues = Vec::new();
-
-        // Check header
-        let headers = rdr.headers().unwrap();
-        if headers.len() != CSV_COLUMNS.len() {
-            issues.push(DiagnosticIssue {
-                description: "Header column count mismatch".to_string(),
-                location: Some("Line 1".to_string()),
-                current: Some(format!("{} columns", headers.len())),
-                should_be: Some(format!("{} columns", CSV_COLUMNS.len())),
-                why: "Downstream tools expect an exact CSV schema".to_string(),
-            });
-        } else {
-            for (i, col) in CSV_COLUMNS.iter().enumerate() {
-                let current_col = headers.get(i).unwrap_or_default();
-                if current_col != *col {
-                    issues.push(DiagnosticIssue {
-                        description: format!("Header column {} mismatch", i),
-                        location: Some(format!("Column {}", i + 1)),
-                        current: Some(current_col.to_string()),
-                        should_be: Some(col.to_string()),
-                        why: "Column names must match the system specification exactly".to_string(),
-                    });
-                }
-            }
-        }
-
-        if !issues.is_empty() {
+        if files.is_empty() {
             return DiagnosticStatus::Fail {
-                issues,
-                fix: "Regenerate the manifest using the 'aggregate' command".to_string(),
+                issues: vec![DiagnosticIssue {
+                    description: "No generated routing.csv files found".to_string(),
+                    location: Some(root.display().to_string()),
+                    current: None,
+                    should_be: Some("At least one generated sub-hub routing.csv".to_string()),
+                    why: "The native pipeline publishes per-sub-hub routing.csv files as its routing source of truth".to_string(),
+                }],
+                fix: "Run 'aggregate' and verify skills-aggregated output".to_string(),
             };
         }
 
-        // Check rows (limit to 10 errors)
-        let mut row_count = 0;
-        for result in rdr.records() {
-            row_count += 1;
-            let record = result.unwrap();
-
-            let hub = record.get(0).unwrap_or_default();
-            if !VALID_HUBS.contains(&hub) {
+        let mut issues = Vec::new();
+        for path in files {
+            if let Err(error) = validate_routing_csv(&path) {
                 issues.push(DiagnosticIssue {
-                    description: format!("Invalid hub found: '{}'", hub),
-                    location: Some(format!("Line {}", row_count + 1)),
-                    current: Some(hub.to_string()),
-                    should_be: Some(format!("One of: {:?}", VALID_HUBS)),
-                    why: "Hub names are strictly limited to the 11 verified hubs".to_string(),
+                    description: error,
+                    location: Some(path.display().to_string()),
+                    current: None,
+                    should_be: Some("skill_id,description,src_path".to_string()),
+                    why: "Consumers require the generated routing schema and resolvable source identifiers".to_string(),
                 });
-            }
-
-            if issues.len() >= 10 {
-                break;
+                if issues.len() == 10 {
+                    break;
+                }
             }
         }
 
@@ -197,8 +397,7 @@ impl Check for CsvSchemaCheck {
         } else {
             DiagnosticStatus::Fail {
                 issues,
-                fix: "Check the SKILL.md frontmatter for valid hub names and run aggregate"
-                    .to_string(),
+                fix: "Regenerate the output and repair malformed routing.csv files".to_string(),
             }
         }
     }
@@ -253,197 +452,58 @@ impl Check for RepoIntegrityCheck {
     }
 }
 
-// 5. Master Router Check
+// 5. Validate the generated master router, never the repository's source AGENTS.md.
 struct MasterRouterCheck;
 impl Check for MasterRouterCheck {
     fn name(&self) -> &str {
-        "Skills Bank Master Router (SKILL.md)"
+        "Generated Skills Bank Master Router"
     }
+
     fn run(&self) -> DiagnosticStatus {
-        // Prefer the dynamic AGENTS.md as the canonical entrypoint.
-        let agents_candidates = [
-            Path::new("skills-aggregated/AGENTS.md"),
-            Path::new("skills-bank/skills-aggregated/AGENTS.md"),
-            Path::new("AGENTS.md"),
-            Path::new("../AGENTS.md"),
-            Path::new("skills-bank/AGENTS.md"),
-        ];
-
-        if agents_candidates.iter().any(|p| p.exists()) {
-            return DiagnosticStatus::Pass;
-        }
-
-        // Fallback: still accept legacy SKILL.md if present (backward compatibility)
-        let candidates = [
-            Path::new("skills-aggregated/SKILL.md"),
-            Path::new("skills-bank/skills-aggregated/SKILL.md"),
-        ];
-
-        let path = candidates.iter().find(|p| p.exists());
-        if path.is_none() {
-            return DiagnosticStatus::Warn {
+        match validate_master_router(generated_root()) {
+            Ok(()) => DiagnosticStatus::Pass,
+            Err(error) => DiagnosticStatus::Fail {
                 issues: vec![DiagnosticIssue {
-                    description: "Master router not found (AGENTS.md or SKILL.md)".to_string(),
-                    location: Some("skills-aggregated/".to_string()),
+                    description: error,
+                    location: Some(generated_root().join("AGENTS.md").display().to_string()),
                     current: None,
-                    should_be: Some("AGENTS.md or SKILL.md file present".to_string()),
-                    why: "The master router is the entry point for all skill discovery".to_string(),
+                    should_be: Some("A readable generated router linking every generated hub".to_string()),
+                    why: "The generated AGENTS.md is the canonical discovery entrypoint for the generated skill tree".to_string(),
                 }],
-                fix: "Ensure skills-aggregated directory is synchronized".to_string(),
-            };
-        }
-
-        let path = path.unwrap();
-
-        match std::fs::read_to_string(path) {
-            Ok(content) => {
-                if content.contains("11 HUBS ONLY") {
-                    DiagnosticStatus::Pass
-                } else {
-                    DiagnosticStatus::Warn {
-                        issues: vec![DiagnosticIssue {
-                            description: "Guard rules missing".to_string(),
-                            location: Some(path.to_string_lossy().to_string()),
-                            current: None,
-                            should_be: Some("Contains '11 HUBS ONLY' section".to_string()),
-                            why: "Guard rules prevent hallucination by explicitly limiting hubs"
-                                .to_string(),
-                        }],
-                        fix: "Check skills-bank-router template for '11 HUBS ONLY' section"
-                            .to_string(),
-                    }
-                }
-            }
-            Err(e) => DiagnosticStatus::Fail {
-                issues: vec![DiagnosticIssue {
-                    description: format!("Failed to read master router: {}", e),
-                    location: None,
-                    current: None,
-                    should_be: None,
-                    why: "Master router must be readable to verify contents".to_string(),
-                }],
-                fix: "Check file permissions".to_string(),
+                fix: "Run 'aggregate' and verify skills-aggregated/AGENTS.md and each hub router".to_string(),
             },
         }
     }
 }
 
-// 6. V11 Sub-hub routing.csv presence check
+// 6. Validate generated hubs/sub-hubs against the canonical registry.
 struct V11SubHubRoutingCheck;
 impl Check for V11SubHubRoutingCheck {
     fn name(&self) -> &str {
-        "V11 Sub-hub Routing Coverage"
+        "V11 Generated Hub/Sub-hub Registry Consistency"
     }
 
     fn run(&self) -> DiagnosticStatus {
-        let root_candidates = [
-            Path::new("skills-aggregated"),
-            Path::new("skills-bank/skills-aggregated"),
-        ];
-
-        let root = match root_candidates.iter().find(|p| p.exists()) {
-            Some(p) => *p,
-            None => {
-                return DiagnosticStatus::Warn {
-                    issues: vec![DiagnosticIssue {
-                        description: "skills-aggregated not found".to_string(),
-                        location: None,
-                        current: None,
-                        should_be: Some("skills-aggregated/ with hub/sub_hub folders".to_string()),
-                        why: "V11 requires scanning generated sub-hub routing tables".to_string(),
-                    }],
-                    fix: "Run 'aggregate' before doctor V11 validation".to_string(),
-                }
+        match validate_routing_coverage(generated_root()) {
+            Ok(count) => {
+                let _ = count;
+                DiagnosticStatus::Pass
             }
-        };
-
-        let mut missing = Vec::new();
-        let mut _only = 0usize;
-
-        let hub_dirs = match fs::read_dir(root) {
-            Ok(d) => d,
-            Err(e) => {
-                return DiagnosticStatus::Fail {
-                    issues: vec![DiagnosticIssue {
-                        description: format!("Failed to read {}: {}", root.display(), e),
-                        location: Some(root.display().to_string()),
-                        current: None,
-                        should_be: None,
-                        why: "Cannot validate routing coverage without scanning sub-hub folders"
-                            .to_string(),
-                    }],
-                    fix: "Check directory permissions and rerun aggregate".to_string(),
-                }
-            }
-        };
-
-        for hub_entry in hub_dirs.flatten() {
-            let hub_path = hub_entry.path();
-            if !hub_path.is_dir() {
-                continue;
-            }
-            let hub_name = hub_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if hub_name == "lib" || hub_name.starts_with('.') {
-                continue;
-            }
-
-            let sub_dirs = match fs::read_dir(&hub_path) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-
-            for sub_entry in sub_dirs.flatten() {
-                let sub_path = sub_entry.path();
-                if !sub_path.is_dir() {
-                    continue;
-                }
-                let sub_name = sub_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if sub_name == "lib" || sub_name.starts_with('.') {
-                    continue;
-                }
-
-                let has_routing = sub_path.join("routing.csv").exists();
-                if has_routing {
-                    continue;
-                }
-
-                if sub_path.join("SKILL.md").exists() {
-                    _only += 1;
-                    continue;
-                }
-
-                let rel = sub_path
-                    .strip_prefix(root)
-                    .unwrap_or(&sub_path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                missing.push(rel);
-            }
-        }
-
-        if missing.is_empty() {
-            DiagnosticStatus::Pass
-        } else {
-            let preview = missing.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
-            DiagnosticStatus::Fail {
+            Err(error) => DiagnosticStatus::Fail {
                 issues: vec![DiagnosticIssue {
-                    description: format!(
-                        "{} sub-hub folders missing routing.csv ({} -only ignored)",
-                        missing.len(),
-                        _only
-                    ),
-                    location: Some(root.display().to_string()),
-                    current: Some(preview),
-                    should_be: Some("Each sub-hub should include routing.csv".to_string()),
-                    why: "Agents route skills through routing.csv per sub-hub".to_string(),
+                    description: error,
+                    location: Some(generated_root().display().to_string()),
+                    current: None,
+                    should_be: Some("Every generated hub/sub-hub must exist in the canonical registry and contain routing.csv".to_string()),
+                    why: "Unknown or missing routing directories make generated routing inconsistent with the registry".to_string(),
                 }],
-                fix: "Regenerate aggregated outputs and ensure routing.csv is emitted".to_string(),
-            }
+                fix: "Regenerate output and correct hub/sub-hub registration or routing files".to_string(),
+            },
         }
     }
 }
 
-// 7. V12 src_path resolution check
+// 7. Validate that every generated routing source path is present and resolves.
 struct V12RoutingSrcPathCheck;
 impl Check for V12RoutingSrcPathCheck {
     fn name(&self) -> &str {
@@ -451,198 +511,111 @@ impl Check for V12RoutingSrcPathCheck {
     }
 
     fn run(&self) -> DiagnosticStatus {
-        let root_candidates = [
-            Path::new("skills-aggregated"),
-            Path::new("skills-bank/skills-aggregated"),
-        ];
-
-        let root = match root_candidates.iter().find(|p| p.exists()) {
-            Some(p) => *p,
-            None => {
-                return DiagnosticStatus::Warn {
+        let root = generated_root();
+        let files = match routing_files(root) {
+            Ok(files) => files,
+            Err(error) => {
+                return DiagnosticStatus::Fail {
                     issues: vec![DiagnosticIssue {
-                        description: "skills-aggregated not found".to_string(),
-                        location: None,
+                        description: error,
+                        location: Some(root.display().to_string()),
                         current: None,
-                        should_be: Some("skills-aggregated/ with routing.csv files".to_string()),
-                        why: "V12 validates src_path links produced by aggregation".to_string(),
+                        should_be: Some("Readable generated output tree".to_string()),
+                        why: "Source-path validation must not silently skip inaccessible output paths".to_string(),
                     }],
-                    fix: "Run 'aggregate' before doctor V12 validation".to_string(),
-                }
+                    fix: "Check output directory permissions and rerun aggregate".to_string(),
+                };
             }
         };
+        if files.is_empty() {
+            return DiagnosticStatus::Fail {
+                issues: vec![DiagnosticIssue {
+                    description: "No routing.csv files available for src_path validation".to_string(),
+                    location: Some(root.display().to_string()),
+                    current: Some("0 routing files".to_string()),
+                    should_be: Some("At least one routing.csv with source paths".to_string()),
+                    why: "A zero-row validation must not be reported as a successful path check".to_string(),
+                }],
+                fix: "Run 'aggregate' and verify generated routing files".to_string(),
+            };
+        }
 
         #[derive(serde::Deserialize)]
         struct RoutingPathRow {
             skill_id: String,
-            #[serde(default)]
             src_path: String,
         }
 
-        let mut broken = Vec::new();
         let mut total_paths = 0usize;
-
-        let routing_files = walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file() && e.file_name() == "routing.csv")
-            .map(|e| e.path().to_path_buf())
-            .collect::<Vec<_>>();
-
-        for file in routing_files {
-            let mut rdr = match csv::Reader::from_path(&file) {
-                Ok(r) => r,
-                Err(e) => {
-                    broken.push(format!("{}: unreadable csv ({})", file.display(), e));
+        let mut broken = Vec::new();
+        for file in files {
+            let mut reader = match csv::Reader::from_path(&file) {
+                Ok(reader) => reader,
+                Err(error) => {
+                    broken.push(format!("{}: unreadable CSV ({error})", file.display()));
                     continue;
                 }
             };
-
-            for row in rdr.deserialize::<RoutingPathRow>() {
+            for row in reader.deserialize::<RoutingPathRow>() {
                 let row = match row {
-                    Ok(v) => v,
-                    Err(e) => {
-                        broken.push(format!("{}: parse error ({})", file.display(), e));
+                    Ok(row) => row,
+                    Err(error) => {
+                        broken.push(format!("{}: invalid row ({error})", file.display()));
                         continue;
                     }
                 };
-
-                if row.src_path.trim().is_empty() {
+                total_paths += 1;
+                let source = row.src_path.trim();
+                if source.is_empty() {
+                    broken.push(format!("{}: empty src_path for {}", file.display(), row.skill_id));
                     continue;
                 }
-
-                total_paths += 1;
-                let path = Path::new(row.src_path.trim());
-                let resolved = if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    Path::new(".").join(path)
-                };
-
-                if !resolved.exists() {
-                    broken.push(format!("{} -> {}", row.skill_id, row.src_path));
+                if !Path::new(source).is_file() {
+                    broken.push(format!("{} -> {}", row.skill_id, source));
                 }
             }
         }
 
+        if total_paths == 0 {
+            broken.push("routing files contain no source-path rows".to_string());
+        }
         if broken.is_empty() {
             DiagnosticStatus::Pass
         } else {
-            let preview = broken.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
             DiagnosticStatus::Fail {
                 issues: vec![DiagnosticIssue {
-                    description: format!("{} broken src_path entries", broken.len()),
+                    description: format!("{} routing source-path problems", broken.len()),
                     location: Some(root.display().to_string()),
-                    current: Some(preview),
-                    should_be: Some(format!("All {} src_path entries resolve to files", total_paths)),
-                    why: "Broken src_path entries cause silent agent routing failures".to_string(),
+                    current: Some(broken.iter().take(8).cloned().collect::<Vec<_>>().join(", ")),
+                    should_be: Some(format!("All {total_paths} src_path entries resolve to existing files")),
+                    why: "Broken source paths cause routing to fail when an agent attempts to load a skill".to_string(),
                 }],
-                fix: "Rebuild routing.csv and verify src_path rewrite rules".to_string(),
+                fix: "Rebuild routing.csv and verify every src_path points to an existing source file".to_string(),
             }
         }
     }
 }
 
-// 8. Classification Integrity Check
+// 8. Validate the generated subhub index against routing files and canonical definitions.
 struct ClassificationIntegrityCheck;
 impl Check for ClassificationIntegrityCheck {
     fn name(&self) -> &str {
-        "Skills Classification Integrity"
+        "Generated Classification Index Integrity"
     }
 
     fn run(&self) -> DiagnosticStatus {
-        let path = Path::new("hub-manifests.csv");
-        if !path.exists() {
-            return DiagnosticStatus::Warn {
+        match validate_subhub_index(generated_root()) {
+            Ok(()) => DiagnosticStatus::Pass,
+            Err(error) => DiagnosticStatus::Fail {
                 issues: vec![DiagnosticIssue {
-                    description: "hub-manifests.csv not found".to_string(),
-                    location: None,
+                    description: error,
+                    location: Some(generated_root().join("subhub-index.json").display().to_string()),
                     current: None,
-                    should_be: Some("hub-manifests.csv in root".to_string()),
-                    why: "Classification check requires aggregated hub-manifests.csv to exist".to_string(),
+                    should_be: Some("subhub-index entries, canonical assignments, routing paths, and skill counts agree".to_string()),
+                    why: "The generated index is consumed as the directory and classification inventory".to_string(),
                 }],
-                fix: "Run 'aggregate' to generate the manifests".to_string(),
-            };
-        }
-
-        let mut rdr = match csv::Reader::from_path(path) {
-            Ok(r) => r,
-            Err(e) => {
-                return DiagnosticStatus::Fail {
-                    issues: vec![DiagnosticIssue {
-                        description: format!("Failed to open CSV: {}", e),
-                        location: Some("hub-manifests.csv".to_string()),
-                        current: None,
-                        should_be: None,
-                        why: "CSV must be readable to validate classifications".to_string(),
-                    }],
-                    fix: "Re-run aggregate to recreate hub-manifests.csv".to_string(),
-                }
-            }
-        };
-
-        let mut issues = Vec::new();
-        let mut total_skills = 0;
-        let mut business_strategy_count = 0;
-        let mut misplaced_skills = Vec::new();
-
-        for result in rdr.records() {
-            let record = match result {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
-            total_skills += 1;
-
-            let hub = record.get(0).unwrap_or_default();
-            let sub_hub = record.get(1).unwrap_or_default();
-            let skill_id = record.get(2).unwrap_or_default();
-
-            if hub == "business" && sub_hub == "business-strategy" {
-                business_strategy_count += 1;
-
-                // Check for highly technical keywords that should never be in business-strategy
-                let skill_id_lower = skill_id.to_lowercase();
-                if skill_id_lower.contains("netlify") 
-                    || skill_id_lower.contains("gsap") 
-                    || skill_id_lower.contains("duckdb") 
-                    || skill_id_lower.contains("xml-views")
-                    || skill_id_lower.contains("qweb")
-                {
-                    misplaced_skills.push(format!("{} (currently in {}/{})", skill_id, hub, sub_hub));
-                }
-            }
-        }
-
-        if total_skills > 0 {
-            let pct = (business_strategy_count as f32 / total_skills as f32) * 100.0;
-            if pct > 40.0 {
-                issues.push(DiagnosticIssue {
-                    description: "Too many skills assigned to fallback business-strategy hub".to_string(),
-                    location: Some("hub-manifests.csv".to_string()),
-                    current: Some(format!("{} of {} skills ({:.1}%)", business_strategy_count, total_skills, pct)),
-                    should_be: Some("Fewer than 40% of skills in business-strategy".to_string()),
-                    why: "High business-strategy skew indicates a fallback/rule matching bug".to_string(),
-                });
-            }
-        }
-
-        if !misplaced_skills.is_empty() {
-            issues.push(DiagnosticIssue {
-                description: format!("{} technical skills misplaced in business-strategy", misplaced_skills.len()),
-                location: Some("hub-manifests.csv".to_string()),
-                current: Some(misplaced_skills.iter().take(5).cloned().collect::<Vec<_>>().join(", ")),
-                should_be: Some("Technical skills correctly mapped to serverless-edge, databases, or ui-ux".to_string()),
-                why: "Highly technical GSAP/Netlify/DuckDB/Odoo skills belong in technical sub-hubs, not business strategy".to_string(),
-            });
-        }
-
-        if issues.is_empty() {
-            DiagnosticStatus::Pass
-        } else {
-            DiagnosticStatus::Fail {
-                issues,
-                fix: "Refine rules in rules.rs to catch technical skills and prevent fallbacks".to_string(),
-            }
+                fix: "Regenerate output and repair subhub-index.json or its routing.csv artifacts".to_string(),
+            },
         }
     }
 }
@@ -797,3 +770,81 @@ impl Diagnostics {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_routing(path: &Path, rows: &[(&str, &str, &str)]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = fs::File::create(path).unwrap();
+        writeln!(file, "skill_id,description,src_path").unwrap();
+        for (id, description, source) in rows {
+            writeln!(file, "{id},{description},{source}").unwrap();
+        }
+    }
+
+    #[test]
+    fn routing_csv_accepts_native_schema_and_counts_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("routing.csv");
+        write_routing(&path, &[("sample-skill", "sample description", "lib/sample/SKILL.md")]);
+        assert_eq!(validate_routing_csv(&path).unwrap(), 1);
+    }
+
+    #[test]
+    fn routing_csv_rejects_wrong_schema_and_empty_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let wrong = temp.path().join("wrong.csv");
+        fs::write(&wrong, "hub,sub_hub,skill_id,description,outputs\n").unwrap();
+        assert!(validate_routing_csv(&wrong).unwrap_err().contains("expected headers"));
+
+        let empty_source = temp.path().join("empty-source.csv");
+        fs::write(&empty_source, "skill_id,description,src_path\nskill,description,\n").unwrap();
+        assert!(validate_routing_csv(&empty_source).unwrap_err().contains("empty src_path"));
+    }
+
+    #[test]
+    fn master_router_requires_generated_hub_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("frontend/ui-ux")).unwrap();
+        write_routing(&root.join("frontend/ui-ux/routing.csv"), &[("ui-skill", "UI skill", "src/ui/SKILL.md")]);
+        fs::write(root.join("frontend/SKILL.md"), "# frontend Hub\n\n## Sub-Hubs\n| ui-ux | 1 | ui-ux/routing.csv |\n\n## How To Use\n").unwrap();
+        fs::write(root.join("AGENTS.md"), "# Skills Bank Master Router\n\n## Skill Hubs\n\n## How To Use\n\n## Anti-Hallucination Guardrails\n").unwrap();
+        assert!(validate_master_router(root).unwrap_err().contains("does not link"));
+        fs::write(root.join("AGENTS.md"), "# Skills Bank Master Router\n\n## Skill Hubs\n| frontend | 1 | frontend/SKILL.md |\n\n## How To Use\n\n## Anti-Hallucination Guardrails\n").unwrap();
+        assert!(validate_master_router(root).is_ok());
+    }
+
+    #[test]
+    fn coverage_rejects_unregistered_subhub_and_accepts_registered_route() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_routing(&root.join("frontend/ui-ux/routing.csv"), &[("ui-skill", "UI skill", "src/ui/SKILL.md")]);
+        assert_eq!(validate_routing_coverage(root).unwrap(), 1);
+
+        fs::create_dir_all(root.join("frontend/not-registered")).unwrap();
+        assert!(validate_routing_coverage(root).unwrap_err().contains("unknown generated sub-hub"));
+    }
+
+    #[test]
+    fn subhub_index_must_match_routes_and_skill_counts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_routing(&root.join("frontend/ui-ux/routing.csv"), &[("ui-skill", "UI skill", "src/ui/SKILL.md")]);
+        fs::write(
+            root.join("subhub-index.json"),
+            r#"{"subhubs":[{"hub":"frontend","sub_hub":"ui-ux","skills_count":1,"path":"frontend/ui-ux"}]}"#,
+        ).unwrap();
+        assert!(validate_subhub_index(root).is_ok());
+
+        fs::write(
+            root.join("subhub-index.json"),
+            r#"{"subhubs":[{"hub":"frontend","sub_hub":"ui-ux","skills_count":2,"path":"frontend/ui-ux"}]}"#,
+        ).unwrap();
+        assert!(validate_subhub_index(root).unwrap_err().contains("skill count mismatch"));
+    }
+}
+
