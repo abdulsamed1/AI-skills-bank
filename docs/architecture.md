@@ -198,7 +198,7 @@ The generated structure includes:
 - `skills-index.json` and `skills-manifest.json` — per-sub-hub indexes and manifests.
 - `subhub-index.json` — generated index of hubs, sub-hubs, counts, and paths.
 - `.skill-lock.json` — generation metadata, repository information, exclusions, and review-band metadata.
-- `review-band.json` — skills within the configured score band for review.
+- `review-band.json` — skills within the fixed implementation score band (40–80) for review.
 - Skill-directory links under each sub-hub, where link creation succeeds.
 
 Some optional/legacy outputs are not part of the standard CLI aggregate path. For example, the global `hub-manifests.csv` writer is called only when the caller requests it; the current `run_aggregate_native` path passes `write_global_csv = false`.
