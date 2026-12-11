@@ -114,9 +114,43 @@ fn validate_master_router(root: &Path) -> Result<(), String> {
         if !VALID_HUBS.contains(&hub.as_str()) {
             return Err(format!("generated output contains unknown hub directory: {hub}"));
         }
-        if !entry.path().join("SKILL.md").is_file() {
+        let hub_router_path = entry.path().join("SKILL.md");
+        if !hub_router_path.is_file() {
             return Err(format!("hub router is missing: {hub}/SKILL.md"));
         }
+        let hub_router = fs::read_to_string(&hub_router_path)
+            .map_err(|error| format!("cannot read {}: {error}", hub_router_path.display()))?;
+        for required in [format!("# {hub} Hub"), "## Sub-Hubs".to_string(), "## How To Use".to_string()] {
+            if !hub_router.contains(&required) {
+                return Err(format!("{} is missing required section: {required}", hub_router_path.display()));
+            }
+        }
+
+        let mut linked_subhubs = 0usize;
+        for sub_entry in fs::read_dir(entry.path())
+            .map_err(|error| format!("cannot read generated hub {hub}: {error}"))? {
+            let sub_entry = sub_entry.map_err(|error| format!("cannot read sub-hub entry: {error}"))?;
+            if !sub_entry.file_type().map_err(|error| error.to_string())?.is_dir() {
+                continue;
+            }
+            let subhub = sub_entry.file_name().to_string_lossy().to_string();
+            if subhub.starts_with('.') || sub_entry.path().join("SKILL.md").is_file() {
+                continue;
+            }
+            if !sub_entry.path().join("routing.csv").is_file() {
+                continue;
+            }
+            let expected_subhub_row = format!("| {subhub} |");
+            if !hub_router.lines().any(|line| line.trim_start().starts_with(&expected_subhub_row)
+                && line.contains(&format!("{subhub}/routing.csv"))) {
+                return Err(format!("hub router {hub}/SKILL.md does not link generated sub-hub: {subhub}"));
+            }
+            linked_subhubs += 1;
+        }
+        if linked_subhubs == 0 {
+            return Err(format!("hub router {hub}/SKILL.md does not link any generated sub-hubs"));
+        }
+
         let expected_row = format!("| {hub} |");
         if !content.lines().any(|line| line.trim_start().starts_with(&expected_row)
             && line.contains(&format!("{hub}/SKILL.md"))) {
@@ -743,8 +777,9 @@ mod tests {
     fn master_router_requires_generated_hub_links() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        fs::create_dir_all(root.join("frontend")).unwrap();
-        fs::write(root.join("frontend/SKILL.md"), "# Frontend").unwrap();
+        fs::create_dir_all(root.join("frontend/ui-ux")).unwrap();
+        write_routing(&root.join("frontend/ui-ux/routing.csv"), &[("ui-skill", "UI skill", "src/ui/SKILL.md")]);
+        fs::write(root.join("frontend/SKILL.md"), "# frontend Hub\n\n## Sub-Hubs\n| ui-ux | 1 | ui-ux/routing.csv |\n\n## How To Use\n").unwrap();
         fs::write(root.join("AGENTS.md"), "# Skills Bank Master Router\n\n## Skill Hubs\n\n## How To Use\n\n## Anti-Hallucination Guardrails\n").unwrap();
         assert!(validate_master_router(root).unwrap_err().contains("does not link"));
         fs::write(root.join("AGENTS.md"), "# Skills Bank Master Router\n\n## Skill Hubs\n| frontend | 1 | frontend/SKILL.md |\n\n## How To Use\n\n## Anti-Hallucination Guardrails\n").unwrap();
