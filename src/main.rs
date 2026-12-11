@@ -902,7 +902,7 @@ fn run_doctor(repo_root: &Path) -> Result<CommandResult> {
 }
 
 
-fn checklist_task_counts(content: &str) -> (usize, usize) {
+fn checklist_task_counts(content: &str) -> (usize, usize, bool) {
     let mut total = 0usize;
     let mut unchecked = 0usize;
     let mut fence: Option<(char, usize)> = None;
@@ -967,11 +967,14 @@ fn checklist_task_counts(content: &str) -> (usize, usize) {
         }
     }
 
-    (total, unchecked)
+    (total, unchecked, in_html_comment || fence.is_some())
 }
 
 fn validate_parity_checklist(content: &str) -> Result<usize> {
-    let (total, unchecked) = checklist_task_counts(content);
+    let (total, unchecked, malformed) = checklist_task_counts(content);
+    if malformed {
+        bail!("Release gate failed: parity checklist contains an unclosed code fence or HTML comment");
+    }
     if total == 0 {
         bail!("Release gate failed: parity checklist contains no Markdown task items");
     }
@@ -1493,15 +1496,22 @@ mod release_gate_tests {
             "# CLI parity\n- [x] Real completed item.\n\nExample:\n{}markdown\n- [ ] This is only an example.\n{}\n<!--\n{}\n- [ ] This is inside an HTML comment.\n-->\n",
             fence, fence, fence
         );
-        assert_eq!(checklist_task_counts(&content), (1, 0));
+        assert_eq!(checklist_task_counts(&content), (1, 0, false));
         assert!(validate_parity_checklist(&content).is_ok());
     }
 
     #[test]
     fn checklist_parser_counts_supported_bullets_and_open_items() {
         let content = "- [x] first\n* [X] second\n+ [ ] third\n";
-        assert_eq!(checklist_task_counts(content), (3, 1));
+        assert_eq!(checklist_task_counts(content), (3, 1, false));
         assert!(validate_parity_checklist(content).unwrap_err().to_string().contains("1 unchecked"));
+    }
+
+    #[test]
+    fn checklist_rejects_unclosed_code_fences_and_comments() {
+        let fence = char::from(96).to_string().repeat(3);
+        assert!(validate_parity_checklist(&format!("- [x] done\n{}md\n- [ ] hidden", fence)).is_err());
+        assert!(validate_parity_checklist("- [x] done\n<!-- unclosed comment").is_err());
     }
 
     #[test]
