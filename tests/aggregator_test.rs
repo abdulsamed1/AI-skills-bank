@@ -5,10 +5,12 @@ use skills_bank::components::pinlock::{PinLock, PinnedRepo};
 use skills_bank::components::CommandResult;
 use skills_bank::utils::progress::ProgressManager;
 use skills_bank::utils::theme::Theme;
+use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tempfile::tempdir;
 
 #[test]
@@ -97,8 +99,85 @@ fn make_aggregator() -> Aggregator {
     )))
 }
 
+/// Serializes tests that invoke `git`, and (for the fake-git framing test)
+/// owns a PATH mutation for its whole lifetime. The framing test mutates
+/// the process PATH, so every other git-using test in this binary must hold
+/// this lock while it runs git subprocesses; the guard restores PATH on drop
+/// (including panic unwind).
+static GIT_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct GitEnvGuard {
+    original_path: Option<OsString>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl GitEnvGuard {
+    fn lock_only() -> Self {
+        Self {
+            original_path: None,
+            _lock: GIT_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+
+    fn with_fake_git(fake_bin: &Path) -> Self {
+        let mut guard = Self::lock_only();
+        let original = env::var_os("PATH");
+        let mut paths = vec![fake_bin.to_path_buf()];
+        if let Some(orig) = &original {
+            paths.extend(env::split_paths(orig));
+        }
+        env::set_var("PATH", env::join_paths(paths).unwrap());
+        guard.original_path = original;
+        guard
+    }
+}
+
+impl Drop for GitEnvGuard {
+    fn drop(&mut self) {
+        match &self.original_path {
+            Some(orig) => env::set_var("PATH", orig),
+            None => env::remove_var("PATH"),
+        }
+    }
+}
+
+fn real_git_path() -> PathBuf {
+    if let Some(path) = env::var_os("PATH") {
+        for dir in env::split_paths(&path) {
+            let candidate = dir.join("git");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("/usr/bin/git")
+}
+
+/// Fake `git` that delegates everything to the real git except
+/// `cat-file --batch`, for which it emits a malformed header line and exits.
+/// This makes `BlobReader` hit a framing-fatal error deterministically
+/// while `ensure_pin_objects`/`list_skill_files` (delegate path) still work.
+fn write_fake_git(fake_bin: &Path) {
+    fs::create_dir_all(fake_bin).unwrap();
+    let real = real_git_path();
+    let script = format!(
+        "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    cat-file) printf 'garbage-not-a-cat-file-header\\n'; exit 0 ;;\n  esac\ndone\nexec {} \"$@\"\n",
+        real.display()
+    );
+    let path = fake_bin.join("git");
+    fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn aggregate_from_pins_matches_working_tree_parse() {
+    let _guard = GitEnvGuard::lock_only();
     let root = tempdir().unwrap();
     let (origin, url) = make_origin_repo(root.path());
     let cache = root.path().join("cache");
@@ -144,6 +223,7 @@ async fn aggregate_from_pins_matches_working_tree_parse() {
 
 #[tokio::test]
 async fn systemic_pin_failure_aborts() {
+    let _guard = GitEnvGuard::lock_only();
     let root = tempdir().unwrap();
     let (origin, url) = make_origin_repo(root.path());
     let cache = root.path().join("cache");
@@ -168,6 +248,46 @@ async fn systemic_pin_failure_aborts() {
 
     let agg = make_aggregator();
     assert!(agg.aggregate_from_pins(&cache, &pins).await.is_err());
+}
+
+#[tokio::test]
+async fn stream_fatal_blob_error_aborts_aggregation() {
+    // Real setup first (real git, no PATH mutation yet).
+    let root = tempdir().unwrap();
+    let (_origin, url) = make_origin_repo(root.path());
+    let cache = root.path().join("cache");
+    let repo = Repository {
+        name: "demo-repo".to_string(),
+        url: url.clone(),
+        branch: None,
+    };
+
+    gitcache::ensure_index_clone(&cache, &repo).await.unwrap();
+    let sha = gitcache::resolve_pin(&cache, "demo-repo").await.unwrap();
+
+    let mut pins = PinLock::default();
+    pins.upsert(PinnedRepo {
+        name: "demo-repo".to_string(),
+        url: url.clone(),
+        branch: None,
+        sha: sha.clone(),
+        partial: true,
+    });
+
+    // Install a fake `git` whose `cat-file --batch` emits a malformed
+    // header (stream-fatal framing error) while every other git call
+    // delegates to the real git, so pin/tree enumeration still succeed and
+    // only the blob read goes fatal.
+    let fake_bin = root.path().join("fakebin");
+    write_fake_git(&fake_bin);
+    let _guard = GitEnvGuard::with_fake_git(&fake_bin);
+
+    let agg = make_aggregator();
+    let result = agg.aggregate_from_pins(&cache, &pins).await;
+    assert!(
+        result.is_err(),
+        "stream-fatal blob framing error must abort, not return partial Ok: {result:?}"
+    );
 }
 
 #[test]

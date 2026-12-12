@@ -371,6 +371,53 @@ pub fn github_raw_url(repo_url: &str, sha: &str, rel_path: &str) -> Option<Strin
     ))
 }
 
+/// Classification of a `BlobReader` failure.
+///
+/// `Skippable` failures (object missing, non-blob type, non-UTF-8 content)
+/// leave the `--batch` stream aligned — any payload was fully consumed —
+/// so the caller may warn and continue with the next file. `Fatal`
+/// failures (EOF, malformed header, invalid size, truncated payload, bad
+/// LF separator, broken pipe, child death) leave stream alignment unknown;
+/// the caller must abort the repo instead of reusing the reader.
+#[derive(Debug)]
+pub enum BlobReadError {
+    Skippable(String),
+    Fatal(SkillManageError),
+}
+
+impl std::fmt::Display for BlobReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BlobReadError::Skippable(m) => write!(f, "{}", m),
+            BlobReadError::Fatal(e) => write!(f, "{}", e),
+        }
+    }
+}
+
+impl std::error::Error for BlobReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            BlobReadError::Skippable(_) => None,
+            BlobReadError::Fatal(e) => Some(e),
+        }
+    }
+}
+
+impl From<std::io::Error> for BlobReadError {
+    fn from(e: std::io::Error) -> Self {
+        BlobReadError::Fatal(SkillManageError::IoError(e))
+    }
+}
+
+impl From<BlobReadError> for SkillManageError {
+    fn from(e: BlobReadError) -> Self {
+        match e {
+            BlobReadError::Skippable(m) => SkillManageError::GitError(m),
+            BlobReadError::Fatal(e) => e,
+        }
+    }
+}
+
 /// Persistent `git cat-file --batch` reader for one index clone.
 ///
 /// Sends `<sha>:<rel_path>` queries and reads each announced blob payload
@@ -406,21 +453,26 @@ impl BlobReader {
         })
     }
 
-    pub fn read_skill(&mut self, sha: &str, rel_path: &str) -> Result<String, SkillManageError> {
+    pub fn read_skill(&mut self, sha: &str, rel_path: &str) -> Result<String, BlobReadError> {
+        // IO failures here (broken pipe, child death) are stream-fatal via
+        // the From<io::Error> impl.
         writeln!(self.stdin, "{}:{}", sha, rel_path)?;
         self.stdin.flush()?;
 
         let mut header = String::new();
         let n = self.stdout.read_line(&mut header)?;
         if n == 0 {
-            return Err(SkillManageError::GitError(format!(
-                "git cat-file closed stdout while reading {}:{}",
-                sha, rel_path
+            return Err(BlobReadError::Fatal(SkillManageError::GitError(
+                format!(
+                    "git cat-file closed stdout while reading {}:{}",
+                    sha, rel_path
+                ),
             )));
         }
         let header = header.trim_end_matches(['\r', '\n']);
         if header.ends_with(" missing") {
-            return Err(SkillManageError::GitError(format!(
+            // No payload follows a missing header; the stream stays aligned.
+            return Err(BlobReadError::Skippable(format!(
                 "object missing for {}:{}",
                 sha, rel_path
             )));
@@ -432,41 +484,47 @@ impl BlobReader {
         let (obj_type, size_str) = match (obj_type, size_str) {
             (Some(t), Some(s)) => (t, s),
             _ => {
-                return Err(SkillManageError::GitError(format!(
-                    "unexpected git cat-file header for {}:{}: {:?}",
-                    sha, rel_path, header
+                return Err(BlobReadError::Fatal(SkillManageError::GitError(
+                    format!(
+                        "unexpected git cat-file header for {}:{}: {:?}",
+                        sha, rel_path, header
+                    ),
                 )));
             }
         };
         let size: usize = size_str.parse().map_err(|_| {
-            SkillManageError::GitError(format!(
+            BlobReadError::Fatal(SkillManageError::GitError(format!(
                 "invalid git cat-file size {:?} for {}:{}",
                 size_str, sha, rel_path
-            ))
+            )))
         })?;
 
         // Read exactly the announced payload plus its trailing LF; never
-        // read unbounded.
+        // read unbounded. Truncation/EOF here is stream-fatal (io::Error).
         let mut buf = vec![0u8; size];
         self.stdout.read_exact(&mut buf)?;
         let mut lf = [0u8; 1];
         self.stdout.read_exact(&mut lf)?;
         if lf[0] != b'\n' {
-            return Err(SkillManageError::GitError(format!(
-                "unexpected git cat-file separator after {}:{}",
-                sha, rel_path
+            return Err(BlobReadError::Fatal(SkillManageError::GitError(
+                format!(
+                    "unexpected git cat-file separator after {}:{}",
+                    sha, rel_path
+                ),
             )));
         }
 
+        // Payload fully consumed at this point, so type/content problems
+        // below are safe to skip per file.
         if obj_type != "blob" {
-            return Err(SkillManageError::GitError(format!(
+            return Err(BlobReadError::Skippable(format!(
                 "unexpected git cat-file type {:?} for {}:{} (expected blob)",
                 obj_type, sha, rel_path
             )));
         }
 
         String::from_utf8(buf).map_err(|e| {
-            SkillManageError::GitError(format!(
+            BlobReadError::Skippable(format!(
                 "non-UTF-8 SKILL.md at {}:{}: {}",
                 sha, rel_path, e
             ))

@@ -1,6 +1,6 @@
 pub mod rules;
 
-use crate::components::gitcache::{self, BlobReader};
+use crate::components::gitcache::{self, BlobReadError, BlobReader};
 use crate::components::pinlock::PinLock;
 use crate::components::CommandResult;
 use crate::error::SkillManageError;
@@ -373,8 +373,9 @@ impl Aggregator {
         let mut skipped = 0usize;
 
         // Remote skills: enumerate each pinned tree and read blobs on demand.
-        // Systemic failures (pin objects / tree listing) abort; single-file
-        // read/parse failures warn and skip.
+        // Systemic failures (pin objects / tree listing / stream-fatal blob
+        // framing) abort; per-file missing/non-blob/non-UTF-8/parse failures
+        // warn and skip.
         let mut pinned_repos: Vec<_> = pins.repos.values().collect();
         pinned_repos.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -419,11 +420,18 @@ impl Aggregator {
                             );
                         }
                     },
-                    Err(e) => {
+                    Err(BlobReadError::Fatal(e)) => {
+                        // Stream-fatal (framing/IO/child death): alignment is
+                        // unknown, so abort the whole aggregation rather than
+                        // returning a partial result.
+                        spinner.finish_and_clear();
+                        return Err(e);
+                    }
+                    Err(BlobReadError::Skippable(msg)) => {
                         skipped += 1;
                         eprintln!(
                             "Warning: failed to read {}@{}:{}: {}",
-                            pinned.name, pinned.sha, rel, e
+                            pinned.name, pinned.sha, rel, msg
                         );
                     }
                 }

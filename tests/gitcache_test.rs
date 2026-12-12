@@ -1,5 +1,5 @@
 use skills_bank::components::gitcache::{
-    self, index_clone_dir, materialized_dir, materialized_src_path,
+    self, index_clone_dir, materialized_dir, materialized_src_path, BlobReadError,
 };
 use skills_bank::components::manifest::Repository;
 use std::path::{Path, PathBuf};
@@ -193,6 +193,43 @@ async fn ensure_pin_objects_fetches_missing_tip_sha() {
             "skills/demo/SKILL.md".to_string(),
             "skills/two/SKILL.md".to_string()
         ]
+    );
+}
+
+#[tokio::test]
+async fn blob_reader_skip_errors_keep_stream_aligned() {
+    let root = tempfile::tempdir().unwrap();
+    let (_origin, url) = make_origin(root.path(), true);
+    let cache = root.path().join("cache");
+    let repo = demo_repo(&url);
+
+    gitcache::ensure_index_clone(&cache, &repo).await.unwrap();
+    let sha = gitcache::resolve_pin(&cache, "demo").await.unwrap();
+    let clone_dir = index_clone_dir(&cache, "demo");
+
+    let mut reader = gitcache::BlobReader::spawn(&clone_dir).unwrap();
+
+    // Missing object: skippable, no payload follows the header.
+    let err = reader
+        .read_skill(&sha, "skills/nope/SKILL.md")
+        .unwrap_err();
+    assert!(
+        matches!(err, BlobReadError::Skippable(_)),
+        "missing object should be Skippable, got {err:?}"
+    );
+
+    // Non-blob (tree): skippable, payload consumed before the error.
+    let err = reader.read_skill(&sha, "skills/demo").unwrap_err();
+    assert!(
+        matches!(err, BlobReadError::Skippable(_)),
+        "non-blob should be Skippable, got {err:?}"
+    );
+
+    // Stream stayed aligned across both skips: the real blob still reads.
+    let content = reader.read_skill(&sha, "skills/demo/SKILL.md").unwrap();
+    assert!(
+        content.contains("name: demo"),
+        "unexpected blob content: {content:?}"
     );
 }
 
