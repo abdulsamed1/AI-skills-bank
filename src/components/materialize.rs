@@ -12,24 +12,47 @@ use std::process::{Command, Stdio};
 /// the pinned SHA the directory was extracted from.
 pub const MATERIALIZED_MARKER: &str = ".skills-bank-materialized";
 
-/// Drive one async gitcache helper (`ensure_pin_objects` /
-/// `ensure_index_clone`) to completion from this synchronous API. Each call
-/// builds a short-lived current-thread runtime; the CLI invokes
-/// `materialize` via `spawn_blocking`, so this never nests inside the main
-/// runtime.
-fn run_gitcache_fut<F, T>(fut: F) -> Result<T, SkillManageError>
-where
-    F: std::future::Future<Output = Result<T, SkillManageError>>,
-{
-    let runtime = tokio::runtime::Builder::new_current_thread()
+fn build_runtime() -> Result<tokio::runtime::Runtime, SkillManageError> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| {
             SkillManageError::GitError(format!(
                 "failed to create runtime for git cache operation: {e}"
             ))
-        })?;
-    runtime.block_on(fut)
+        })
+}
+
+/// Drive one async gitcache helper (`ensure_pin_objects` /
+/// `ensure_index_clone`) to completion from this synchronous API.
+///
+/// Outside a runtime this builds a short-lived current-thread runtime and
+/// `block_on`s directly. Inside a runtime (an async caller invoked the sync
+/// API directly) building/blocking on a runtime would panic, so the future
+/// is instead driven on a spawned thread with its own runtime; a panicked
+/// worker thread is mapped to `GitError`, never propagated as a panic.
+fn run_gitcache_fut<F, T>(fut: F) -> Result<T, SkillManageError>
+where
+    F: std::future::Future<Output = Result<T, SkillManageError>> + Send + 'static,
+    T: Send + 'static,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let handle = std::thread::spawn(move || build_runtime().and_then(|rt| rt.block_on(fut)));
+        return match handle.join() {
+            Ok(result) => result,
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                Err(SkillManageError::GitError(format!(
+                    "git cache operation panicked: {msg}"
+                )))
+            }
+        };
+    }
+    build_runtime()?.block_on(fut)
 }
 
 fn normalize_rel_dir(skill_rel_dir: &str) -> String {
@@ -107,7 +130,14 @@ pub fn materialize_skill(
 
     let clone_dir = index_clone_dir(cache_dir, repo_name);
     let url = origin_url(&clone_dir);
-    run_gitcache_fut(ensure_pin_objects(cache_dir, repo_name, &url, sha))?;
+    // Owned captures: the bridge future must be 'static so it can move to a
+    // worker thread when called from inside a runtime.
+    let cache_owned = cache_dir.to_path_buf();
+    let repo_owned = repo_name.to_string();
+    let sha_owned = sha.to_string();
+    run_gitcache_fut(async move {
+        ensure_pin_objects(&cache_owned, &repo_owned, &url, &sha_owned).await
+    })?;
 
     // Capture the archive bytes for just this skill directory.
     let mut archive_cmd = Command::new("git");
@@ -286,6 +316,22 @@ pub fn routing_skill_ids(routing_csv: &Path) -> Result<Vec<String>, SkillManageE
         .collect())
 }
 
+/// First routing file (in the given order) containing `skill_id`. Parse
+/// errors — in particular the old-schema `ConfigError` — are propagated
+/// rather than treated as "does not contain", so a stale routing file
+/// surfaces the migration message instead of a misleading not-found.
+pub fn find_routing_containing<'a>(
+    routing_files: &'a [PathBuf],
+    skill_id: &str,
+) -> Result<Option<&'a PathBuf>, SkillManageError> {
+    for file in routing_files {
+        if routing_skill_ids(file)?.iter().any(|id| id == skill_id) {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}
+
 /// Parse `.../materialized/<repo>@<sha>/<rel_dir>/SKILL.md` into
 /// `(repo, sha, skill_rel_dir)`.
 fn parse_materialized_src_path(src_path: &str) -> Result<(String, String, String), SkillManageError> {
@@ -398,7 +444,10 @@ pub fn materialize_from_routing(
             url: derive_clone_url(&row.src_url),
             branch: None,
         };
-        run_gitcache_fut(ensure_index_clone(cache_dir, &bootstrap))?;
+        let cache_owned = cache_dir.to_path_buf();
+        run_gitcache_fut(async move {
+            ensure_index_clone(&cache_owned, &bootstrap).await
+        })?;
     }
 
     materialize_skill(cache_dir, &repo, &sha, &rel_dir)

@@ -8,7 +8,9 @@ use skills_bank::components::native_pipeline::{
 use skills_bank::components::diagnostics::Diagnostics;
 use skills_bank::components::fetcher::Fetcher;
 use skills_bank::components::manifest::{RepoManifest, Repository};
-use skills_bank::components::materialize::{materialize_from_routing, routing_skill_ids};
+use skills_bank::components::materialize::{
+    find_routing_containing, materialize_from_routing, routing_skill_ids,
+};
 use skills_bank::components::pinlock::PIN_LOCK_FILE_NAME;
 use skills_bank::components::CommandResult;
 use skills_bank::utils::paths::skills_bank_cache_dir;
@@ -462,14 +464,9 @@ fn run_materialize_command(args: &[String]) -> Result<()> {
         let dest = if let Some(file) = &explicit_routing {
             materialize_from_routing(file, skill_id, &cache_dir)?
         } else {
-            // First routing.csv (sorted) containing the skill_id wins.
-            let file = local_files
-                .iter()
-                .find(|f| {
-                    routing_skill_ids(f)
-                        .map(|ids| ids.contains(skill_id))
-                        .unwrap_or(false)
-                })
+            // First routing.csv (sorted) containing the skill_id wins;
+            // parse errors (e.g. old schema) propagate instead of masking.
+            let file = find_routing_containing(&local_files, skill_id)?
                 .ok_or_else(|| {
                     anyhow::anyhow!(
                         "skill_id '{skill_id}' not found in any of the {} routing.csv file(s) under skills-aggregated",

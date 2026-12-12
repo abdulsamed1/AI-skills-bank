@@ -1,6 +1,8 @@
 use skills_bank::components::gitcache;
 use skills_bank::components::manifest::Repository;
-use skills_bank::components::materialize::{materialize_from_routing, materialize_skill};
+use skills_bank::components::materialize::{
+    find_routing_containing, materialize_from_routing, materialize_skill,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -189,4 +191,72 @@ fn materialize_from_routing_not_found_and_missing_clone_errors() {
             .contains("run 'skills-bank fetch' in the skills-bank project"),
         "{err}"
     );
+}
+
+/// Regression: the sync API called directly from an async (runtime) context
+/// must return Ok/Err, never panic with "Cannot start a runtime from
+/// within a runtime".
+#[tokio::test(flavor = "current_thread")]
+async fn materialize_skill_from_async_context_does_not_panic() {
+    let root = tempfile::tempdir().unwrap();
+    // Fixture setup needs its own thread: this test body runs inside a
+    // runtime, and setup_cache builds one itself.
+    let setup_root = root.path().to_path_buf();
+    let (cache, _url, sha) =
+        std::thread::spawn(move || setup_cache(&setup_root)).join().unwrap();
+
+    let dest = materialize_skill(&cache, "demo-repo", &sha, "skills/demo").unwrap();
+    assert!(dest.join("SKILL.md").exists());
+    assert!(dest.join("scripts/run.sh").exists());
+
+    // Error path (unfetchable pinned sha) is likewise a value, not a panic.
+    let err = materialize_skill(&cache, "demo-repo", &"0".repeat(40), "skills/demo")
+        .unwrap_err();
+    assert!(err.to_string().contains("Git error"), "{err}");
+}
+
+/// Regression: project-local first-match search must surface the old-schema
+/// migration error instead of treating the file as not containing the skill.
+#[test]
+fn find_routing_containing_propagates_old_schema_error() {
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("a/routing.csv");
+    let second = root.path().join("b/routing.csv");
+    write_file(
+        &first,
+        "skill_id,description,src_path\ndemo,Demo skill,lib/demo-repo/skills/demo/SKILL.md\n",
+    );
+    write_file(
+        &second,
+        "skill_id,description,src_path,src_url,commit\ndemo,Demo skill,materialized/demo-repo@abc123/skills/demo/SKILL.md,,abc123\n",
+    );
+    let files = vec![first, second];
+
+    let err = find_routing_containing(&files, "demo").unwrap_err();
+    assert!(err.to_string().contains("old schema"), "{err}");
+}
+
+#[test]
+fn find_routing_containing_first_match_wins() {
+    let root = tempfile::tempdir().unwrap();
+    let header = "skill_id,description,src_path,src_url,commit\n";
+    let f1 = root.path().join("a/routing.csv");
+    let f2 = root.path().join("b/routing.csv");
+    let f3 = root.path().join("c/routing.csv");
+    write_file(&f1, &format!("{header}other,Other,src/other/SKILL.md,,\n"));
+    write_file(
+        &f2,
+        &format!("{header}demo,Demo,materialized/demo-repo@abc123/skills/demo/SKILL.md,,abc123\n"),
+    );
+    write_file(
+        &f3,
+        &format!("{header}demo,Demo,materialized/demo-repo@def456/skills/demo/SKILL.md,,def456\n"),
+    );
+    let files = vec![f1, f2.clone(), f3];
+
+    assert_eq!(
+        find_routing_containing(&files, "demo").unwrap(),
+        Some(&f2)
+    );
+    assert_eq!(find_routing_containing(&files, "nope").unwrap(), None);
 }
