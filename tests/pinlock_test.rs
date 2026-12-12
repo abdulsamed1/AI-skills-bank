@@ -1,4 +1,5 @@
-use skills_bank::components::pinlock::{PinLock, PinnedRepo};
+use skills_bank::components::pinlock::{PinLock, PinnedRepo, PIN_LOCK_FILE_NAME};
+use skills_bank::error::SkillManageError;
 use skills_bank::utils::paths::skills_bank_cache_dir;
 use std::path::PathBuf;
 
@@ -13,6 +14,18 @@ fn pinlock_roundtrip_and_missing_error() {
     let loaded = PinLock::load(dir.path()).unwrap();
     assert_eq!(loaded.get("demo").unwrap().sha, "abc123");
     assert!(dir.path().join(".skills-bank.lock.json").exists());
+}
+
+#[test]
+fn pinlock_corrupt_file_is_config_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(PIN_LOCK_FILE_NAME), "{not valid json").unwrap();
+    match PinLock::load(dir.path()).unwrap_err() {
+        SkillManageError::ConfigError(msg) => {
+            assert!(msg.contains("Failed to parse pin lock"), "unexpected message: {msg}");
+        }
+        other => panic!("expected ConfigError, got {other:?}"),
+    }
 }
 
 #[test]

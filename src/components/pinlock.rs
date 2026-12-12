@@ -42,8 +42,13 @@ impl PinLock {
             )));
         }
         let content = std::fs::read_to_string(&path)?;
-        let lock: Self = serde_json::from_str(&content)
-            .map_err(|e| SkillManageError::ManifestParseError(e.to_string()))?;
+        let lock: Self = serde_json::from_str(&content).map_err(|e| {
+            SkillManageError::ConfigError(format!(
+                "Failed to parse pin lock at {}: {}",
+                path.display(),
+                e
+            ))
+        })?;
         Ok(lock)
     }
 
