@@ -1,7 +1,8 @@
 use crate::components::manifest::Repository;
 use crate::error::SkillManageError;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 /// Directory of the blobless index clone for `repo_name`:
 /// `<cache_dir>/repos/<repo_name>`.
@@ -333,4 +334,149 @@ pub fn list_skill_files(clone_dir: &Path, sha: &str) -> Result<Vec<String>, Skil
         .collect();
     files.sort();
     Ok(files)
+}
+
+/// Build the raw-content URL for a file at a pinned SHA on GitHub.
+///
+/// Parses `https://github.com/<owner>/<repo>(.git)` and
+/// `git@github.com:<owner>/<repo>(.git)`; returns
+/// `https://raw.githubusercontent.com/<owner>/<repo>/<sha>/<rel_path>`.
+/// Returns `None` for any other host or malformed form.
+pub fn github_raw_url(repo_url: &str, sha: &str, rel_path: &str) -> Option<String> {
+    let url = repo_url.trim().trim_end_matches('/');
+    let rest = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("git@github.com:"))?;
+    let mut parts = rest.split('/');
+    let owner = parts.next()?;
+    let repo_raw = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
+    let rel = rel_path.trim_start_matches('/');
+    if owner.is_empty()
+        || repo.is_empty()
+        || sha.is_empty()
+        || rel.is_empty()
+        || owner.chars().any(|c| c.is_whitespace())
+        || repo.chars().any(|c| c.is_whitespace())
+        || sha.chars().any(|c| c.is_whitespace() || c == '/')
+    {
+        return None;
+    }
+    Some(format!(
+        "https://raw.githubusercontent.com/{}/{}/{}/{}",
+        owner, repo, sha, rel
+    ))
+}
+
+/// Persistent `git cat-file --batch` reader for one index clone.
+///
+/// Sends `<sha>:<rel_path>` queries and reads each announced blob payload
+/// (exactly `<size>` bytes plus the trailing LF). Dropping the reader kills
+/// the child process, so one reader per repo never leaks a process.
+pub struct BlobReader {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl BlobReader {
+    pub fn spawn(cache_clone: &Path) -> Result<BlobReader, SkillManageError> {
+        let mut child = std::process::Command::new("git")
+            .arg("-C")
+            .arg(cache_clone)
+            .args(["cat-file", "--batch"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            SkillManageError::GitError("failed to open git cat-file stdin".to_string())
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            SkillManageError::GitError("failed to open git cat-file stdout".to_string())
+        })?;
+        Ok(Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    pub fn read_skill(&mut self, sha: &str, rel_path: &str) -> Result<String, SkillManageError> {
+        writeln!(self.stdin, "{}:{}", sha, rel_path)?;
+        self.stdin.flush()?;
+
+        let mut header = String::new();
+        let n = self.stdout.read_line(&mut header)?;
+        if n == 0 {
+            return Err(SkillManageError::GitError(format!(
+                "git cat-file closed stdout while reading {}:{}",
+                sha, rel_path
+            )));
+        }
+        let header = header.trim_end_matches(['\r', '\n']);
+        if header.ends_with(" missing") {
+            return Err(SkillManageError::GitError(format!(
+                "object missing for {}:{}",
+                sha, rel_path
+            )));
+        }
+        let mut parts = header.split_whitespace();
+        let _oid = parts.next();
+        let obj_type = parts.next();
+        let size_str = parts.next();
+        let (obj_type, size_str) = match (obj_type, size_str) {
+            (Some(t), Some(s)) => (t, s),
+            _ => {
+                return Err(SkillManageError::GitError(format!(
+                    "unexpected git cat-file header for {}:{}: {:?}",
+                    sha, rel_path, header
+                )));
+            }
+        };
+        let size: usize = size_str.parse().map_err(|_| {
+            SkillManageError::GitError(format!(
+                "invalid git cat-file size {:?} for {}:{}",
+                size_str, sha, rel_path
+            ))
+        })?;
+
+        // Read exactly the announced payload plus its trailing LF; never
+        // read unbounded.
+        let mut buf = vec![0u8; size];
+        self.stdout.read_exact(&mut buf)?;
+        let mut lf = [0u8; 1];
+        self.stdout.read_exact(&mut lf)?;
+        if lf[0] != b'\n' {
+            return Err(SkillManageError::GitError(format!(
+                "unexpected git cat-file separator after {}:{}",
+                sha, rel_path
+            )));
+        }
+
+        if obj_type != "blob" {
+            return Err(SkillManageError::GitError(format!(
+                "unexpected git cat-file type {:?} for {}:{} (expected blob)",
+                obj_type, sha, rel_path
+            )));
+        }
+
+        String::from_utf8(buf).map_err(|e| {
+            SkillManageError::GitError(format!(
+                "non-UTF-8 SKILL.md at {}:{}: {}",
+                sha, rel_path, e
+            ))
+        })
+    }
+}
+
+impl Drop for BlobReader {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }

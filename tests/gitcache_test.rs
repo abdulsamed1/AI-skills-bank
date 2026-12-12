@@ -197,6 +197,63 @@ async fn ensure_pin_objects_fetches_missing_tip_sha() {
 }
 
 #[test]
+fn github_raw_url_formats_https_and_ssh_urls() {
+    let sha = "abc123";
+    let rel = "skills/demo/SKILL.md";
+    let expected = Some(
+        "https://raw.githubusercontent.com/Owner/Repo/abc123/skills/demo/SKILL.md".to_string(),
+    );
+    assert_eq!(
+        gitcache::github_raw_url("https://github.com/Owner/Repo.git", sha, rel),
+        expected
+    );
+    assert_eq!(
+        gitcache::github_raw_url("https://github.com/Owner/Repo", sha, rel),
+        expected
+    );
+    assert_eq!(
+        gitcache::github_raw_url("git@github.com:Owner/Repo.git", sha, rel),
+        expected
+    );
+    assert_eq!(
+        gitcache::github_raw_url("git@github.com:Owner/Repo", sha, rel),
+        expected
+    );
+}
+
+#[test]
+fn github_raw_url_rejects_non_github_and_malformed() {
+    let sha = "abc123";
+    let rel = "skills/demo/SKILL.md";
+    assert_eq!(
+        gitcache::github_raw_url("https://gitlab.com/Owner/Repo.git", sha, rel),
+        None
+    );
+    assert_eq!(
+        gitcache::github_raw_url("file:///tmp/origin", sha, rel),
+        None
+    );
+    assert_eq!(gitcache::github_raw_url("not-a-url", sha, rel), None);
+    assert_eq!(
+        gitcache::github_raw_url("https://github.com/OnlyOwner", sha, rel),
+        None
+    );
+    assert_eq!(
+        gitcache::github_raw_url("https://github.com/", sha, rel),
+        None
+    );
+    assert_eq!(
+        gitcache::github_raw_url("git@github.com:Owner", sha, rel),
+        None
+    );
+    assert_eq!(gitcache::github_raw_url("", sha, rel), None);
+    assert_eq!(
+        gitcache::github_raw_url("https://github.com/Owner/Repo/extra", sha, rel),
+        None
+    );
+}
+
+#[test]
 fn cache_path_layout_helpers() {
     let cache = Path::new("/tmp/sb-cache");
     assert_eq!(

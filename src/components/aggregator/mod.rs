@@ -1,10 +1,11 @@
 pub mod rules;
 
+use crate::components::gitcache::{self, BlobReader};
+use crate::components::pinlock::PinLock;
 use crate::components::CommandResult;
 use crate::error::SkillManageError;
 use crate::utils::atomicity::write_file_atomic;
 use crate::utils::progress::ProgressManager;
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,14 @@ pub struct SkillMetadata {
     pub action: Option<String>,
     #[serde(default)]
     pub content_body: Option<String>,
+    #[serde(default)]
+    pub repo_name: Option<String>,
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub rel_path: Option<String>,
+    #[serde(default)]
+    pub src_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -236,9 +245,16 @@ impl Aggregator {
 
     pub fn parse_skill_md(path: &Path) -> Result<SkillMetadata, SkillManageError> {
         let content = std::fs::read_to_string(path)?;
+        Self::parse_skill_content(&content, path)
+    }
+
+    pub fn parse_skill_content(
+        content: &str,
+        path: &Path,
+    ) -> Result<SkillMetadata, SkillManageError> {
         // Parse YAML when possible, but tolerate malformed or missing frontmatter
         // by extracting key/value lines and falling back to path/body heuristics.
-        let (yaml_part, body_part) = extract_frontmatter_and_body(&content);
+        let (yaml_part, body_part) = extract_frontmatter_and_body(content);
 
         let parsed_doc = if let Some(yaml) = yaml_part {
             serde_yaml::from_str::<serde_yaml::Value>(yaml).ok()
@@ -336,73 +352,124 @@ impl Aggregator {
             required,
             action,
             content_body,
+            repo_name: None,
+            commit: None,
+            rel_path: None,
+            src_url: None,
         })
     }
 
-    pub async fn aggregate(&self, _force: bool) -> Result<CommandResult, SkillManageError> {
-        let source_roots = [Path::new("src"), Path::new("lib")]
-            .into_iter()
-            .filter(|p| p.exists() && p.is_dir())
-            .collect::<Vec<_>>();
-
-        if source_roots.is_empty() {
-            return Err(SkillManageError::ConfigError(
-                "No source directories found (expected 'src' or 'lib').".to_string(),
-            ));
-        }
-
+    pub async fn aggregate_from_pins(
+        &self,
+        cache_dir: &Path,
+        pins: &PinLock,
+    ) -> Result<CommandResult, SkillManageError> {
         let spinner = self.progress.create_spinner("Scanning skills...");
         if let Some(reporter) = &self.progress.reporter {
             reporter.report(0, 100, "Scanning for SKILL.md files...".to_string());
         }
 
-        let mut paths: Vec<PathBuf> = source_roots
-            .iter()
-            .flat_map(|root| {
-                WalkDir::new(root)
-                    .into_iter()
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.file_name() == "SKILL.md")
-                    .map(|e| e.path().to_path_buf())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let mut results: Vec<SkillMetadata> = Vec::new();
+        let mut skipped = 0usize;
 
-        if paths.is_empty() {
+        // Remote skills: enumerate each pinned tree and read blobs on demand.
+        // Systemic failures (pin objects / tree listing) abort; single-file
+        // read/parse failures warn and skip.
+        let mut pinned_repos: Vec<_> = pins.repos.values().collect();
+        pinned_repos.sort_by(|a, b| a.name.cmp(&b.name));
+
+        for pinned in pinned_repos {
+            gitcache::ensure_pin_objects(cache_dir, &pinned.name, &pinned.url, &pinned.sha)
+                .await?;
+            let clone_dir = gitcache::index_clone_dir(cache_dir, &pinned.name);
+            let files = gitcache::list_skill_files(&clone_dir, &pinned.sha)?;
+
+            let short_sha: String = pinned.sha.chars().take(8).collect();
+            let msg = format!(
+                "Found {} SKILL.md files in {}@{}. Applying rules...",
+                files.len(),
+                pinned.name,
+                short_sha
+            );
+            spinner.set_message(msg.clone());
+            if let Some(reporter) = &self.progress.reporter {
+                reporter.report(20, 100, msg);
+            }
+
+            let mut reader = BlobReader::spawn(&clone_dir)?;
+            for rel in &files {
+                let virtual_path = PathBuf::from(format!("lib/{}/{}", pinned.name, rel));
+                match reader.read_skill(&pinned.sha, rel) {
+                    Ok(content) => match Self::parse_skill_content(&content, &virtual_path) {
+                        Ok(mut meta) => {
+                            meta.repo_name = Some(pinned.name.clone());
+                            meta.commit = Some(pinned.sha.clone());
+                            meta.rel_path = Some(rel.clone());
+                            meta.src_url =
+                                gitcache::github_raw_url(&pinned.url, &pinned.sha, rel);
+                            if rules::apply_rules(&mut meta) {
+                                results.push(meta);
+                            }
+                        }
+                        Err(e) => {
+                            skipped += 1;
+                            eprintln!(
+                                "Warning: failed to parse {}@{}:{}: {}",
+                                pinned.name, pinned.sha, rel, e
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        skipped += 1;
+                        eprintln!(
+                            "Warning: failed to read {}@{}:{}: {}",
+                            pinned.name, pinned.sha, rel, e
+                        );
+                    }
+                }
+            }
+            // BlobReader dropped here (repo end), killing the cat-file child.
+        }
+
+        // Local skills: scan `src/` only (remote skills no longer live in lib/).
+        let mut local_found = 0usize;
+        let src_root = Path::new("src");
+        if src_root.is_dir() {
+            let mut local_paths: Vec<PathBuf> = WalkDir::new(src_root)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name() == "SKILL.md")
+                .map(|e| e.path().to_path_buf())
+                .collect();
+            local_paths.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+            local_found = local_paths.len();
+
+            for path in &local_paths {
+                match Self::parse_skill_md(path) {
+                    Ok(mut meta) => {
+                        // Apply rules: categorization, exclusions, triggers, phase
+                        if rules::apply_rules(&mut meta) {
+                            results.push(meta);
+                        }
+                    }
+                    Err(e) => {
+                        skipped += 1;
+                        eprintln!("Error parsing {}: {}", path.display(), e);
+                    }
+                }
+            }
+        }
+
+        if pins.repos.is_empty() && local_found == 0 {
+            spinner.finish_and_clear();
             return Err(SkillManageError::ConfigError(
                 "No SKILL.md files found under source directories (src/lib).".to_string(),
             ));
         }
 
-        // Ensure deterministic traversal order across OS/filesystems.
-        paths.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
-
-        let msg = format!("Found {} SKILL.md files. Applying rules...", paths.len());
-        spinner.set_message(msg.clone());
-        if let Some(reporter) = &self.progress.reporter {
-            reporter.report(20, 100, msg);
-        }
-
-        let results: Vec<SkillMetadata> = paths
-            .par_iter()
-            .filter_map(|path| {
-                match Self::parse_skill_md(path) {
-                    Ok(mut meta) => {
-                        // Apply rules: categorization, exclusions, triggers, phase
-                        if rules::apply_rules(&mut meta) {
-                            Some(meta)
-                        } else {
-                            // Excluded by policy
-                            None
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("Error parsing {}: {}", path.display(), e);
-                        None
-                    }
-                }
-            })
-            .collect();
+        // Ensure deterministic order across OS/filesystems: dedup below runs
+        // over the combined, path-sorted list (virtual paths for remote skills).
+        results.sort_by(|a, b| a.path.to_string_lossy().cmp(&b.path.to_string_lossy()));
 
         let mut seen_names = HashSet::new();
         let mut seen_descriptions = HashSet::new();
@@ -421,6 +488,13 @@ impl Aggregator {
                 continue;
             }
             unique_results.push(meta);
+        }
+
+        if skipped > 0 {
+            eprintln!(
+                "Warning: skipped {} SKILL.md file(s) that failed to read or parse.",
+                skipped
+            );
         }
 
         spinner.finish_with_message(format!(
@@ -484,5 +558,13 @@ impl Aggregator {
         spinner.finish_with_message("Successfully generated hub-manifests.csv");
         Ok(())
     }
+}
+
+/// Parse `SKILL.md` content held in memory; see `Aggregator::parse_skill_content`.
+pub fn parse_skill_content(
+    content: &str,
+    path: &Path,
+) -> Result<SkillMetadata, SkillManageError> {
+    Aggregator::parse_skill_content(content, path)
 }
 

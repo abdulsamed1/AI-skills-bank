@@ -1,7 +1,9 @@
 use crate::components::aggregator::{Aggregator, SkillMetadata};
 use crate::components::aggregator::rules;
+use crate::components::pinlock::{PinLock, PIN_LOCK_FILE_NAME};
 use crate::components::CommandResult;
 use crate::error::SkillManageError;
+use crate::utils::paths::skills_bank_cache_dir;
 use crate::utils::atomicity::{sync_dir_atomic, write_file_atomic, sync_contents_as_links};
 use home::home_dir;
 use crate::utils::progress::ProgressManager;
@@ -111,7 +113,27 @@ pub async fn aggregate_to_output(
     let progress = Arc::new(ProgressManager::new(show_progress, false, Arc::clone(&theme), None));
     let aggregator = Aggregator::new(Arc::clone(&progress));
 
-    let result = aggregator.aggregate(false).await?;
+    let cache_dir = skills_bank_cache_dir();
+    let pins = match PinLock::load(repo_root) {
+        Ok(pins) => pins,
+        Err(e) => {
+            // Missing lock: fall back to local `src/`-only aggregation when
+            // `src/` contains at least one SKILL.md, else surface the error.
+            let pin_lock_path = repo_root.join(PIN_LOCK_FILE_NAME);
+            let src_dir = repo_root.join("src");
+            let has_local_skill = src_dir.is_dir()
+                && WalkDir::new(&src_dir)
+                    .into_iter()
+                    .filter_map(|entry| entry.ok())
+                    .any(|entry| entry.file_name() == "SKILL.md");
+            if !pin_lock_path.exists() && has_local_skill {
+                PinLock::default()
+            } else {
+                return Err(e);
+            }
+        }
+    };
+    let result = aggregator.aggregate_from_pins(&cache_dir, &pins).await?;
     let mut skills = match result {
         CommandResult::Aggregate { skills } => skills,
         _ => {
