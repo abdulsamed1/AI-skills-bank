@@ -3,6 +3,7 @@ pub mod diagnostics;
 pub mod fetcher;
 pub mod manifest;
 pub mod native_pipeline;
+pub mod pinlock;
 pub mod syncer;
 pub mod llm;
 
