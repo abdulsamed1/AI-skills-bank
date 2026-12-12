@@ -75,10 +75,21 @@ fn validate_routing_csv(path: &Path) -> Result<usize, String> {
     }
 
     let mut rows = 0usize;
+    let mut seen_skill_ids = std::collections::HashSet::new();
     for record in reader.records() {
         let record = record.map_err(|error| format!("invalid CSV record: {error}"))?;
-        if record.get(0).unwrap_or_default().trim().is_empty() {
+        let skill_id = record.get(0).unwrap_or_default().trim();
+        if skill_id.is_empty() {
             return Err(format!("row {} has an empty skill_id", rows + 2));
+        }
+        if record.get(1).unwrap_or_default().trim().is_empty() {
+            return Err(format!("row {} has an empty description", rows + 2));
+        }
+        if !seen_skill_ids.insert(skill_id.to_string()) {
+            return Err(format!(
+                "row {} has a duplicate skill_id: {skill_id}",
+                rows + 2
+            ));
         }
         if record.get(2).unwrap_or_default().trim().is_empty() {
             return Err(format!("row {} has an empty src_path", rows + 2));
@@ -86,6 +97,29 @@ fn validate_routing_csv(path: &Path) -> Result<usize, String> {
         rows += 1;
     }
     Ok(rows)
+}
+
+/// Extract link targets ending in `suffix` (e.g. "/SKILL.md" or "/routing.csv")
+/// from Markdown table rows, returning the path without the suffix.
+fn table_link_targets(content: &str, suffix: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('|') {
+            continue;
+        }
+        for token in trimmed.split(|ch: char| ch == '|' || ch.is_whitespace()) {
+            let token = token.trim_matches(|ch: char| {
+                matches!(ch, '[' | ']' | '(' | ')' | '`' | '<' | '>' | ',')
+            });
+            if let Some(target) = token.strip_suffix(suffix) {
+                if !target.is_empty() {
+                    targets.push(target.to_string());
+                }
+            }
+        }
+    }
+    targets
 }
 
 fn validate_master_router(root: &Path) -> Result<(), String> {
@@ -131,6 +165,7 @@ fn validate_master_router(root: &Path) -> Result<(), String> {
         }
 
         let mut linked_subhubs = 0usize;
+        let mut generated_subhubs = std::collections::HashSet::new();
         for sub_entry in fs::read_dir(entry.path())
             .map_err(|error| format!("cannot read generated hub {hub}: {error}"))? {
             let sub_entry = sub_entry.map_err(|error| format!("cannot read sub-hub entry: {error}"))?;
@@ -149,10 +184,31 @@ fn validate_master_router(root: &Path) -> Result<(), String> {
                 && line.contains(&format!("{subhub}/routing.csv"))) {
                 return Err(format!("hub router {hub}/SKILL.md does not link generated sub-hub: {subhub}"));
             }
+            generated_subhubs.insert(subhub);
             linked_subhubs += 1;
         }
         if linked_subhubs == 0 {
             return Err(format!("hub router {hub}/SKILL.md does not link any generated sub-hubs"));
+        }
+        let mut phantom_subhubs: Vec<String> = table_link_targets(&hub_router, "/routing.csv")
+            .into_iter()
+            .map(|target| {
+                target
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&target)
+                    .to_string()
+            })
+            .filter(|subhub| !generated_subhubs.contains(subhub))
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        if !phantom_subhubs.is_empty() {
+            phantom_subhubs.sort();
+            return Err(format!(
+                "hub router {hub}/SKILL.md links unknown sub-hub: {}",
+                phantom_subhubs[0]
+            ));
         }
 
         let expected_row = format!("| {hub} |");
@@ -164,6 +220,21 @@ fn validate_master_router(root: &Path) -> Result<(), String> {
     }
     if hubs.is_empty() {
         return Err("no generated hub directories were found".to_string());
+    }
+    let generated_hubs: std::collections::HashSet<&str> =
+        hubs.iter().map(String::as_str).collect();
+    let mut phantom_hubs: Vec<String> = table_link_targets(&content, "/SKILL.md")
+        .into_iter()
+        .filter(|hub| !hub.contains('/') && !generated_hubs.contains(hub.as_str()))
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    if !phantom_hubs.is_empty() {
+        phantom_hubs.sort();
+        return Err(format!(
+            "master router links unknown hub: {}",
+            phantom_hubs[0]
+        ));
     }
     Ok(())
 }
@@ -271,7 +342,25 @@ fn validate_subhub_index(root: &Path) -> Result<(), String> {
         .map(|path| root.join(path).join("routing.csv"))
         .collect::<std::collections::HashSet<_>>();
     if actual_files != indexed_files {
-        return Err("subhub-index.json does not match the generated routing.csv directory set".to_string());
+        let mut differing: Vec<String> = actual_files
+            .symmetric_difference(&indexed_files)
+            .map(|path| {
+                path.strip_prefix(root)
+                    .unwrap_or(path)
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        differing.sort();
+        let shown = differing.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+        let extra = if differing.len() > 8 {
+            format!(" (and {} more)", differing.len() - 8)
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "subhub-index.json does not match the generated routing.csv directory set: {shown}{extra}"
+        ));
     }
     Ok(())
 }
@@ -503,6 +592,64 @@ impl Check for V11SubHubRoutingCheck {
     }
 }
 
+/// Validate that every `src_path` in the given routing files resolves to an
+/// existing file under `base`. Returns the number of validated rows.
+fn validate_routing_src_paths(files: &[PathBuf], base: &Path) -> Result<usize, String> {
+    #[derive(serde::Deserialize)]
+    struct RoutingPathRow {
+        skill_id: String,
+        src_path: String,
+    }
+
+    let mut total_paths = 0usize;
+    let mut broken = Vec::new();
+    for file in files {
+        let mut reader = match csv::Reader::from_path(file) {
+            Ok(reader) => reader,
+            Err(error) => {
+                broken.push(format!("{}: unreadable CSV ({error})", file.display()));
+                continue;
+            }
+        };
+        for row in reader.deserialize::<RoutingPathRow>() {
+            let row = match row {
+                Ok(row) => row,
+                Err(error) => {
+                    broken.push(format!("{}: invalid row ({error})", file.display()));
+                    continue;
+                }
+            };
+            total_paths += 1;
+            let source = row.src_path.trim();
+            if source.is_empty() {
+                broken.push(format!("{}: empty src_path for {}", file.display(), row.skill_id));
+                continue;
+            }
+            if !base.join(source).is_file() {
+                broken.push(format!("{} -> {}", row.skill_id, source));
+            }
+        }
+    }
+
+    if total_paths == 0 {
+        broken.push("routing files contain no source-path rows".to_string());
+    }
+    if broken.is_empty() {
+        Ok(total_paths)
+    } else {
+        let shown = broken.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
+        let extra = if broken.len() > 8 {
+            format!(" (and {} more)", broken.len() - 8)
+        } else {
+            String::new()
+        };
+        Err(format!(
+            "{} routing source-path problems: {shown}{extra}",
+            broken.len()
+        ))
+    }
+}
+
 // 7. Validate that every generated routing source path is present and resolves.
 struct V12RoutingSrcPathCheck;
 impl Check for V12RoutingSrcPathCheck {
@@ -540,58 +687,18 @@ impl Check for V12RoutingSrcPathCheck {
             };
         }
 
-        #[derive(serde::Deserialize)]
-        struct RoutingPathRow {
-            skill_id: String,
-            src_path: String,
-        }
-
-        let mut total_paths = 0usize;
-        let mut broken = Vec::new();
-        for file in files {
-            let mut reader = match csv::Reader::from_path(&file) {
-                Ok(reader) => reader,
-                Err(error) => {
-                    broken.push(format!("{}: unreadable CSV ({error})", file.display()));
-                    continue;
-                }
-            };
-            for row in reader.deserialize::<RoutingPathRow>() {
-                let row = match row {
-                    Ok(row) => row,
-                    Err(error) => {
-                        broken.push(format!("{}: invalid row ({error})", file.display()));
-                        continue;
-                    }
-                };
-                total_paths += 1;
-                let source = row.src_path.trim();
-                if source.is_empty() {
-                    broken.push(format!("{}: empty src_path for {}", file.display(), row.skill_id));
-                    continue;
-                }
-                if !Path::new(source).is_file() {
-                    broken.push(format!("{} -> {}", row.skill_id, source));
-                }
-            }
-        }
-
-        if total_paths == 0 {
-            broken.push("routing files contain no source-path rows".to_string());
-        }
-        if broken.is_empty() {
-            DiagnosticStatus::Pass
-        } else {
-            DiagnosticStatus::Fail {
+        match validate_routing_src_paths(&files, Path::new(".")) {
+            Ok(_) => DiagnosticStatus::Pass,
+            Err(error) => DiagnosticStatus::Fail {
                 issues: vec![DiagnosticIssue {
-                    description: format!("{} routing source-path problems", broken.len()),
+                    description: error.clone(),
                     location: Some(root.display().to_string()),
-                    current: Some(broken.iter().take(8).cloned().collect::<Vec<_>>().join(", ")),
-                    should_be: Some(format!("All {total_paths} src_path entries resolve to existing files")),
+                    current: Some(error),
+                    should_be: Some("All src_path entries resolve to existing files".to_string()),
                     why: "Broken source paths cause routing to fail when an agent attempts to load a skill".to_string(),
                 }],
                 fix: "Rebuild routing.csv and verify every src_path points to an existing source file".to_string(),
-            }
+            },
         }
     }
 }
@@ -845,6 +952,177 @@ mod tests {
             r#"{"subhubs":[{"hub":"frontend","sub_hub":"ui-ux","skills_count":2,"path":"frontend/ui-ux"}]}"#,
         ).unwrap();
         assert!(validate_subhub_index(root).unwrap_err().contains("skill count mismatch"));
+    }
+
+    #[test]
+    fn routing_csv_rejects_empty_description_and_duplicate_skill_id() {
+        let temp = tempfile::tempdir().unwrap();
+
+        let empty_description = temp.path().join("empty-description.csv");
+        fs::write(
+            &empty_description,
+            "skill_id,description,src_path\nsample-skill,,lib/sample/SKILL.md\n",
+        )
+        .unwrap();
+        assert!(validate_routing_csv(&empty_description)
+            .unwrap_err()
+            .contains("empty description"));
+
+        let duplicate = temp.path().join("duplicate.csv");
+        fs::write(
+            &duplicate,
+            "skill_id,description,src_path\nsample-skill,First,lib/a/SKILL.md\nsample-skill,Second,lib/b/SKILL.md\n",
+        )
+        .unwrap();
+        assert!(validate_routing_csv(&duplicate)
+            .unwrap_err()
+            .contains("duplicate skill_id"));
+    }
+
+    fn master_router_fixture(root: &Path) {
+        fs::create_dir_all(root.join("frontend/ui-ux")).unwrap();
+        write_routing(
+            &root.join("frontend/ui-ux/routing.csv"),
+            &[("ui-skill", "UI skill", "src/ui/SKILL.md")],
+        );
+        fs::write(
+            root.join("frontend/SKILL.md"),
+            "# frontend Hub\n\n## Sub-Hubs\n| ui-ux | 1 | ui-ux/routing.csv |\n\n## How To Use\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("AGENTS.md"),
+            "# Skills Bank Master Router\n\n## Skill Hubs\n| frontend | 1 | frontend/SKILL.md |\n\n## How To Use\n\n## Anti-Hallucination Guardrails\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn master_router_rejects_phantom_hub_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        master_router_fixture(root);
+        assert!(validate_master_router(root).is_ok());
+
+        fs::write(
+            root.join("AGENTS.md"),
+            "# Skills Bank Master Router\n\n## Skill Hubs\n| frontend | 1 | frontend/SKILL.md |\n| nosuchhub | 9 | nosuchhub/SKILL.md |\n\n## How To Use\n\n## Anti-Hallucination Guardrails\n",
+        )
+        .unwrap();
+        assert!(validate_master_router(root)
+            .unwrap_err()
+            .contains("unknown hub"));
+    }
+
+    #[test]
+    fn master_router_rejects_phantom_subhub_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        master_router_fixture(root);
+        assert!(validate_master_router(root).is_ok());
+
+        fs::write(
+            root.join("frontend/SKILL.md"),
+            "# frontend Hub\n\n## Sub-Hubs\n| ui-ux | 1 | ui-ux/routing.csv |\n| ghost-sub | 9 | ghost-sub/routing.csv |\n\n## How To Use\n",
+        )
+        .unwrap();
+        assert!(validate_master_router(root)
+            .unwrap_err()
+            .contains("unknown sub-hub"));
+    }
+
+    #[test]
+    fn subhub_index_rejects_duplicate_unknown_hub_and_bad_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_routing(
+            &root.join("frontend/ui-ux/routing.csv"),
+            &[("ui-skill", "UI skill", "src/ui/SKILL.md")],
+        );
+        let index = root.join("subhub-index.json");
+
+        fs::write(
+            &index,
+            r#"{"subhubs":[{"hub":"frontend","sub_hub":"ui-ux","skills_count":1,"path":"frontend/ui-ux"},{"hub":"frontend","sub_hub":"ui-ux","skills_count":1,"path":"frontend/ui-ux"}]}"#,
+        )
+        .unwrap();
+        assert!(validate_subhub_index(root)
+            .unwrap_err()
+            .contains("duplicate"));
+
+        fs::write(
+            &index,
+            r#"{"subhubs":[{"hub":"nosuchhub","sub_hub":"ui-ux","skills_count":1,"path":"nosuchhub/ui-ux"}]}"#,
+        )
+        .unwrap();
+        assert!(validate_subhub_index(root)
+            .unwrap_err()
+            .contains("unknown hub"));
+
+        fs::write(
+            &index,
+            r#"{"subhubs":[{"hub":"frontend","sub_hub":"ui-ux","skills_count":1,"path":"frontend/wrong"}]}"#,
+        )
+        .unwrap();
+        assert!(validate_subhub_index(root)
+            .unwrap_err()
+            .contains("path mismatch"));
+    }
+
+    #[test]
+    fn routing_src_paths_resolve_against_base() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir_all(base.join("lib/sample")).unwrap();
+        fs::write(base.join("lib/sample/SKILL.md"), "# sample\n").unwrap();
+        let routing = base.join("out/routing.csv");
+        write_routing(
+            &routing,
+            &[("sample-skill", "Sample", "lib/sample/SKILL.md")],
+        );
+        assert_eq!(validate_routing_src_paths(&[routing], base).unwrap(), 1);
+    }
+
+    #[test]
+    fn routing_src_paths_report_missing_and_reject_zero_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let missing = base.join("out/routing.csv");
+        write_routing(
+            &missing,
+            &[("ghost-skill", "Ghost", "lib/missing/SKILL.md")],
+        );
+        assert!(validate_routing_src_paths(&[missing], base)
+            .unwrap_err()
+            .contains("lib/missing/SKILL.md"));
+
+        let empty = base.join("empty/routing.csv");
+        write_routing(&empty, &[]);
+        assert!(validate_routing_src_paths(&[empty], base)
+            .unwrap_err()
+            .contains("no source-path rows"));
+    }
+
+    #[test]
+    fn subhub_index_set_mismatch_names_differing_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_routing(
+            &root.join("frontend/ui-ux/routing.csv"),
+            &[("ui-skill", "UI skill", "src/ui/SKILL.md")],
+        );
+        write_routing(
+            &root.join("frontend/web-frameworks/routing.csv"),
+            &[("web-skill", "Web skill", "src/web/SKILL.md")],
+        );
+        fs::write(
+            root.join("subhub-index.json"),
+            r#"{"subhubs":[{"hub":"frontend","sub_hub":"ui-ux","skills_count":1,"path":"frontend/ui-ux"}]}"#,
+        )
+        .unwrap();
+        assert!(validate_subhub_index(root)
+            .unwrap_err()
+            .contains("frontend/web-frameworks/routing.csv"));
     }
 }
 

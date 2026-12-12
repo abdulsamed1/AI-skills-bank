@@ -235,12 +235,12 @@ The implementation therefore provides useful per-operation staging and link-safe
 
 ## 9. Diagnostics and release checks
 
-The `doctor` command runs the checks registered by `src/components/diagnostics.rs`. The generated-artifact checks validate the native output under `skills-aggregated/`: per-sub-hub `routing.csv` headers and required fields, the generated `AGENTS.md`, hub routers and their sub-hub links, generated hub/sub-hub directories against the canonical registry in `rules.rs`, source-path resolution, and agreement between `subhub-index.json` and the routing files. They do not depend on the optional legacy `hub-manifests.csv` output.
+The `doctor` command runs the checks registered by `src/components/diagnostics.rs`. The generated-artifact checks validate the native output under `skills-aggregated/`: per-sub-hub `routing.csv` headers and required fields (non-empty `skill_id`, `description`, and `src_path`; unique `skill_id` per file), the generated `AGENTS.md`, hub routers and their sub-hub links in both directions (links to nonexistent hubs/sub-hubs fail), generated hub/sub-hub directories against the canonical registry in `rules.rs`, source-path resolution, and agreement between `subhub-index.json` and the routing files. They do not depend on the optional legacy `hub-manifests.csv` output.
 
 The `release-gate` command:
 1. Runs diagnostics and requires every registered check to pass (health score 100%).
 2. Requires `docs/cli-parity-checklist.md` to contain at least one actual Markdown task-list item and no unchecked task items.
-3. Ignores task-like examples inside fenced code blocks and HTML comments, and rejects unclosed fences or comments.
+3. Ignores task-like examples inside fenced code blocks, HTML comments, and indented code blocks, and rejects unclosed fences or comments. Counts unordered (`-`, `*`, `+`), ordered (`1.`, `2)`), blockquote-prefixed (`> - [ ]`), and tab-separated (`-\t[ ]`) task items.
 4. Runs `cargo test` from the CLI package directory.
 5. Reports only that these local checks passed; it does not claim production rollout readiness.
 

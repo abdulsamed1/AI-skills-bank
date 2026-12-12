@@ -11,9 +11,14 @@ fn test_help_includes_release_gate() {
     let mut cmd = Command::cargo_bin("skills-bank").expect("binary exists");
     cmd.current_dir(repo_root());
     cmd.arg("--help");
-    cmd.assert()
-        .success()
-        .stdout(contains("release-gate"));
+    let output = cmd.output().expect("help runs");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("release-gate"), "help should mention release-gate: {stdout}");
+    assert!(
+        !stdout.contains("production readiness"),
+        "help must not claim production readiness: {stdout}"
+    );
 }
 
 #[test]

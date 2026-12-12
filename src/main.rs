@@ -339,7 +339,7 @@ fn print_help() {
     println!("    skills-bank cleanup-legacy     # one-time cleanup of legacy repo caches into lib/");
     println!("    skills-bank add-repo <URL>     # add repo then run targeted pipeline");
     println!("    skills-bank doctor             # run diagnostics");
-    println!("    skills-bank release-gate       # enforce production readiness checks");
+    println!("    skills-bank release-gate       # run local diagnostics, checklist, and cargo test checks");
     println!("    skills-bank tui                # (archived - use non-interactive commands instead)");
     println!("    skills-bank --help");
     println!("    skills-bank --version");
@@ -938,9 +938,20 @@ fn checklist_task_counts(content: &str) -> (usize, usize, bool) {
             }
         }
 
-        let visible_trimmed = visible.trim_start();
+        // Lines indented by 4+ spaces (or a tab) are indented code-block
+        // examples, not task items.
+        if visible.starts_with("    ") || visible.starts_with('\t') {
+            continue;
+        }
+
+        let mut visible_trimmed = visible.trim_start();
+        // Strip blockquote prefixes: "> - [ ] ...", ">> - [ ] ...".
+        while let Some(rest) = visible_trimmed.strip_prefix('>') {
+            visible_trimmed = rest.strip_prefix([' ', '\t']).unwrap_or(rest).trim_start();
+        }
+
         let marker = visible_trimmed.chars().next();
-        if marker == Some(char::from(96)) || marker == Some('~') {
+        if marker == Some('`') || marker == Some('~') {
             let marker = marker.unwrap();
             let marker_len = visible_trimmed.chars().take_while(|ch| *ch == marker).count();
             if marker_len >= 3 {
@@ -949,20 +960,33 @@ fn checklist_task_counts(content: &str) -> (usize, usize, bool) {
             }
         }
 
+        // Task marker: bullet (`-`, `*`, `+`) or ordered (`1.`, `2)`),
+        // then space/tab separator(s), then `[ ]` / `[x]` / `[X]`.
         let task = visible_trimmed.as_bytes();
-        if task.len() < 5
-            || !matches!(task[0], b'-' | b'*' | b'+')
-            || task[1] != b' '
-            || task[2] != b'['
-            || task[4] != b']'
-            || !matches!(task[3], b' ' | b'x' | b'X')
-            || (task.len() > 5 && !task[5].is_ascii_whitespace())
+        let marker_end = if !task.is_empty() && matches!(task[0], b'-' | b'*' | b'+') {
+            1
+        } else {
+            let digits = task.iter().take_while(|ch| ch.is_ascii_digit()).count();
+            if digits == 0 || digits >= task.len() || !matches!(task[digits], b'.' | b')') {
+                continue;
+            }
+            digits + 1
+        };
+        let mut bracket = marker_end;
+        while bracket < task.len() && matches!(task[bracket], b' ' | b'\t') {
+            bracket += 1;
+        }
+        if bracket == marker_end
+            || task.get(bracket) != Some(&b'[')
+            || task.get(bracket + 2) != Some(&b']')
+            || !matches!(task.get(bracket + 1), Some(b' ' | b'x' | b'X'))
+            || (task.len() > bracket + 3 && !task[bracket + 3].is_ascii_whitespace())
         {
             continue;
         }
 
         total += 1;
-        if task[3] == b' ' {
+        if task[bracket + 1] == b' ' {
             unchecked += 1;
         }
     }
@@ -1491,7 +1515,7 @@ mod release_gate_tests {
 
     #[test]
     fn checklist_parser_ignores_fenced_code_and_html_comments() {
-        let fence = char::from(96).to_string().repeat(3);
+        let fence = '`'.to_string().repeat(3);
         let content = format!(
             "# CLI parity\n- [x] Real completed item.\n\nExample:\n{}markdown\n- [ ] This is only an example.\n{}\n<!--\n{}\n- [ ] This is inside an HTML comment.\n-->\n",
             fence, fence, fence
@@ -1509,15 +1533,32 @@ mod release_gate_tests {
 
     #[test]
     fn checklist_rejects_unclosed_code_fences_and_comments() {
-        let fence = char::from(96).to_string().repeat(3);
+        let fence = '`'.to_string().repeat(3);
         assert!(validate_parity_checklist(&format!("- [x] done\n{}md\n- [ ] hidden", fence)).is_err());
         assert!(validate_parity_checklist("- [x] done\n<!-- unclosed comment").is_err());
     }
 
     #[test]
+    fn checklist_counts_ordered_blockquote_and_tab_task_forms() {
+        let content = "1. [ ] ordered unchecked\n> - [ ] quoted unchecked\n-\t[ ] tab unchecked\n2) [x] ordered done\n- [x] plain done\n";
+        assert_eq!(checklist_task_counts(content), (5, 3, false));
+        assert!(validate_parity_checklist(content)
+            .unwrap_err()
+            .to_string()
+            .contains("3 unchecked"));
+    }
+
+    #[test]
+    fn checklist_ignores_indented_code_block_examples() {
+        let content = "    - [ ] indented example\n- [x] real done\n";
+        assert_eq!(checklist_task_counts(content), (1, 0, false));
+        assert!(validate_parity_checklist(content).is_ok());
+    }
+
+    #[test]
     fn checklist_rejects_empty_or_example_only_documents() {
         assert!(validate_parity_checklist("# Checklist\nNo tasks yet.").is_err());
-        let fence = char::from(96).to_string().repeat(3);
+        let fence = '`'.to_string().repeat(3);
         let content = format!("{}md\n- [ ] example\n{}", fence, fence);
         assert!(validate_parity_checklist(&content).is_err());
     }
