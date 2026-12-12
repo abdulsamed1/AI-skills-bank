@@ -1,9 +1,281 @@
+use skills_bank::components::gitcache;
+use skills_bank::components::manifest::Repository;
 use skills_bank::components::native_pipeline::*;
+use skills_bank::components::pinlock::{PinLock, PinnedRepo};
+use std::env;
+use std::ffi::OsString;
 use std::fs;
-use tempfile::tempdir;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+use tempfile::{tempdir, TempDir};
+
+/// Serializes tests that run `aggregate_to_output` (it changes the process
+/// cwd and reads the cache dir from the environment).
+static PIPELINE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct PipelineEnvGuard {
+    _lock: MutexGuard<'static, ()>,
+    cache: Option<OsString>,
+    llm: Option<OsString>,
+    mutated: bool,
+}
+
+impl PipelineEnvGuard {
+    fn lock_only() -> Self {
+        Self {
+            _lock: PIPELINE_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            cache: None,
+            llm: None,
+            mutated: false,
+        }
+    }
+
+    fn with_cache(cache: &Path) -> Self {
+        let mut guard = Self::lock_only();
+        guard.cache = env::var_os("SKILLS_BANK_CACHE_DIR");
+        guard.llm = env::var_os("LLM_ENABLED");
+        guard.mutated = true;
+        env::set_var("SKILLS_BANK_CACHE_DIR", cache);
+        env::set_var("LLM_ENABLED", "false");
+        guard
+    }
+}
+
+impl Drop for PipelineEnvGuard {
+    fn drop(&mut self) {
+        if !self.mutated {
+            return;
+        }
+        match &self.cache {
+            Some(v) => env::set_var("SKILLS_BANK_CACHE_DIR", v),
+            None => env::remove_var("SKILLS_BANK_CACHE_DIR"),
+        }
+        match &self.llm {
+            Some(v) => env::set_var("LLM_ENABLED", v),
+            None => env::remove_var("LLM_ENABLED"),
+        }
+    }
+}
+
+fn run_git(args: &[&str], cwd: &Path) {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run git");
+    assert!(
+        output.status.success(),
+        "git {:?} in {} failed: {}",
+        args,
+        cwd.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn collect_named(dir: &Path, name: &str, out: &mut Vec<PathBuf>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name().map(|n| n == name).unwrap_or(false) {
+            out.push(path.clone());
+        }
+        if path.is_dir() && !path.is_symlink() {
+            collect_named(&path, name, out);
+        }
+    }
+}
+
+const DEMO_SKILL: &str = "---\nname: demo\ndescription: Demo skill\n---\n# Demo\n";
+
+/// Build a project whose only skill comes from a pinned `file://` remote,
+/// run the full aggregate pipeline, and return (root, output, cache, sha).
+async fn run_remote_aggregate() -> (TempDir, PathBuf, PathBuf, String) {
+    let root = tempdir().unwrap();
+    let origin = root.path().join("origin");
+    fs::create_dir_all(origin.join("skills/demo")).unwrap();
+    run_git(&["init", "-b", "main"], &origin);
+    run_git(&["config", "user.name", "Test User"], &origin);
+    run_git(&["config", "user.email", "test@example.com"], &origin);
+    run_git(&["config", "uploadpack.allowFilter", "true"], &origin);
+    fs::write(origin.join("skills/demo/SKILL.md"), DEMO_SKILL).unwrap();
+    run_git(&["add", "."], &origin);
+    run_git(&["commit", "-m", "initial"], &origin);
+    let url = format!("file://{}", origin.display());
+
+    let cache = root.path().join("cache");
+    let _guard = PipelineEnvGuard::with_cache(&cache);
+
+    let repo = Repository {
+        name: "demo-repo".to_string(),
+        url: url.clone(),
+        branch: None,
+    };
+    gitcache::ensure_index_clone(&cache, &repo).await.unwrap();
+    let sha = gitcache::resolve_pin(&cache, "demo-repo").await.unwrap();
+
+    let mut pins = PinLock::default();
+    pins.upsert(PinnedRepo {
+        name: "demo-repo".to_string(),
+        url: url.clone(),
+        branch: None,
+        sha: sha.clone(),
+        partial: true,
+    });
+    pins.save(root.path()).unwrap();
+
+    let output = root.path().join("skills-aggregated");
+    let skills = aggregate_to_output(root.path(), &output, None, false, false)
+        .await
+        .unwrap();
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].name, "demo");
+    assert_eq!(skills[0].commit.as_deref(), Some(sha.as_str()));
+
+    (root, output, cache, sha)
+}
+
+#[tokio::test]
+async fn routing_csv_has_url_and_commit_columns() {
+    let (_root, output, _cache, sha) = run_remote_aggregate().await;
+
+    let mut routing_files = Vec::new();
+    collect_named(&output, "routing.csv", &mut routing_files);
+    assert!(!routing_files.is_empty(), "no routing.csv generated");
+
+    let mut found_csv = None;
+    for file in &routing_files {
+        let csv = fs::read_to_string(file).unwrap();
+        if csv.contains("materialized/demo-repo@") {
+            found_csv = Some(csv);
+            break;
+        }
+    }
+    let csv = found_csv.expect("routing.csv with materialized src_path for demo skill");
+
+    let header = csv.lines().next().unwrap();
+    assert_eq!(header, "skill_id,description,src_path,src_url,commit");
+    assert!(
+        csv.contains(&format!(
+            "materialized/demo-repo@{}/skills/demo/SKILL.md",
+            sha
+        )),
+        "src_path is cache-relative materialized path: {csv}"
+    );
+
+    let row = csv
+        .lines()
+        .find(|l| l.starts_with("demo,"))
+        .expect("demo routing row");
+    assert!(
+        row.ends_with(&format!(",{}", sha)),
+        "commit column carries pinned sha: {row}"
+    );
+    let fields: Vec<&str> = row.split(',').collect();
+    assert_eq!(fields.len(), 5, "routing row fields: {row}");
+    assert_eq!(fields[3], "", "file:// origin => src_url must be empty");
+    assert_eq!(fields[4], sha);
+
+    // skills-manifest.json carries the same pinned values.
+    let mut manifest_files = Vec::new();
+    collect_named(&output, "skills-manifest.json", &mut manifest_files);
+    let mut found_entry = None;
+    for file in &manifest_files {
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+        if let Some(skills) = value.get("skills").and_then(|s| s.as_array()) {
+            if let Some(entry) = skills
+                .iter()
+                .find(|e| e.get("skill_id").and_then(|v| v.as_str()) == Some("demo"))
+            {
+                found_entry = Some(entry.clone());
+                break;
+            }
+        }
+    }
+    let entry = found_entry.expect("demo entry in skills-manifest.json");
+    assert_eq!(entry.get("commit").and_then(|v| v.as_str()), Some(sha.as_str()));
+    assert!(
+        entry.get("src_url").map(|v| v.is_null()).unwrap_or(false),
+        "file:// origin => manifest src_url must be null: {entry}"
+    );
+    assert!(
+        entry
+            .get("src_path")
+            .and_then(|v| v.as_str())
+            .map(|p| p.contains(&format!("materialized/demo-repo@{}/", sha)))
+            .unwrap_or(false),
+        "manifest src_path must be the materialized path: {entry}"
+    );
+
+    // Router copy (master AGENTS.md + hub SKILL.md) uses materialize/src_url.
+    let agents = fs::read_to_string(output.join("AGENTS.md")).unwrap();
+    assert!(
+        agents.contains(
+            "skills-bank materialize --routing <path-to-this-routing.csv> <skill_id>"
+        ),
+        "master router must mention materialize: {agents}"
+    );
+    assert!(
+        agents.contains(
+            "ALWAYS load the actual SKILL.md (materialized cache file or src_url) before acting."
+        ),
+        "master router anti-hallucination line: {agents}"
+    );
+    let mut hub_routers = Vec::new();
+    collect_named(&output, "SKILL.md", &mut hub_routers);
+    assert!(
+        hub_routers.iter().any(|p| {
+            fs::read_to_string(p)
+                .map(|c| {
+                    c.contains(
+                        "skills-bank materialize --routing <path-to-this-routing.csv> <skill_id>",
+                    ) && c
+                        .contains("ALWAYS load the actual SKILL.md (materialized cache file or src_url) before acting.")
+                })
+                .unwrap_or(false)
+        }),
+        "hub router SKILL.md must carry the new step 4/5 copy"
+    );
+}
+
+#[tokio::test]
+async fn skill_symlink_points_into_cache_materialized_dir() {
+    let (_root, output, _cache, sha) = run_remote_aggregate().await;
+
+    let mut candidates = Vec::new();
+    collect_named(&output, "demo", &mut candidates);
+    let mut found_target = None;
+    for path in &candidates {
+        if let Ok(target) = fs::read_link(path) {
+            found_target = Some(target);
+            break;
+        }
+    }
+    let target = found_target.expect("demo skill symlink in aggregated output");
+    let target_str = target.to_string_lossy().replace('\\', "/");
+    assert!(
+        target_str.contains(&format!(
+            "materialized/demo-repo@{}/skills/demo",
+            sha
+        )),
+        "symlink target must point into cache materialized dir: {target_str}"
+    );
+    assert!(
+        !target_str.contains("lib/demo-repo"),
+        "symlink must not point at the old lib/ clone path: {target_str}"
+    );
+}
 
 #[tokio::test]
 async fn test_native_aggregate_generates_outputs() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = PipelineEnvGuard::lock_only();
     let root = tempdir()?;
     let src = root.path().join("src").join("demo-repo").join("skills").join("sample-skill");
     fs::create_dir_all(&src)?;
@@ -46,6 +318,17 @@ body
     let hub = &skills[0].hub;
     let sub_hub = &skills[0].sub_hub;
     assert!(output.join(hub).join(sub_hub).join("skills-manifest.json").exists());
+    // Local src/ rows keep their src_path and carry empty src_url/commit.
+    let routing =
+        fs::read_to_string(output.join(hub).join(sub_hub).join("routing.csv"))?;
+    assert_eq!(
+        routing.lines().next().unwrap_or_default(),
+        "skill_id,description,src_path,src_url,commit"
+    );
+    assert!(
+        routing.contains("src/demo-repo/skills/sample-skill/SKILL.md,,"),
+        "local routing row must keep repo-relative src_path with empty url/commit:\n{routing}"
+    );
     // SKILL.md is no longer generated by the native pipeline
     assert!(!output.join("SKILL.md").exists());
 

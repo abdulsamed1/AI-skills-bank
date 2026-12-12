@@ -1,5 +1,6 @@
 use crate::components::aggregator::{Aggregator, SkillMetadata};
 use crate::components::aggregator::rules;
+use crate::components::gitcache;
 use crate::components::pinlock::{PinLock, PIN_LOCK_FILE_NAME};
 use crate::components::CommandResult;
 use crate::error::SkillManageError;
@@ -54,6 +55,10 @@ struct RoutingRow {
     skill_id: String,
     description: String,
     src_path: String,
+    #[serde(default)]
+    src_url: String,
+    #[serde(default)]
+    commit: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -79,6 +84,8 @@ struct ReviewCandidate {
     sub_hub: String,
     score: u32,
     src_path: String,
+    src_url: Option<String>,
+    commit: Option<String>,
 }
 
 const REVIEW_BAND_MIN_SCORE: u32 = 40;
@@ -92,10 +99,15 @@ struct ExistingAssignments {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 struct ExistingRoutingRow {
     skill_id: String,
     #[serde(default)]
     src_path: String,
+    #[serde(default)]
+    src_url: String,
+    #[serde(default)]
+    commit: String,
 }
 
 pub async fn aggregate_to_output(
@@ -1314,12 +1326,23 @@ fn rewrite_routing_csv_to_absolute(
 
             let src = row.src_path.trim().to_string();
             if src.is_empty() || is_absolute_src_path(&src) {
+                // Absolute paths (including absolute-under-cache paths from
+                // an already-rewritten copy) are accepted as-is.
+                rows.push(row);
+                continue;
+            }
+
+            let normalized_src = src.replace('\\', "/");
+            if normalized_src.starts_with("materialized/") {
+                // Cache-relative remote rows are accepted as-is here; their
+                // absolute rewrite against the cache dir lands with the
+                // `cache_dir` parameter of this function (later task).
                 rows.push(row);
                 continue;
             }
 
             // Rewrite only known relative roots that point to local repository files.
-            if !(src.starts_with("lib/") || src.starts_with("src/")) {
+            if !(normalized_src.starts_with("lib/") || normalized_src.starts_with("src/")) {
                 rows.push(row);
                 continue;
             }
@@ -1688,13 +1711,13 @@ description: |
 1. Match user request to a sub-hub from the table above.
 2. Open `<sub_hub>/routing.csv` in this directory.
 3. Find the `skill_id` row whose `description` best matches the task.
-4. Read the full skill from the `src_path` column (relative to repo root) or directly via `<sub_hub>/<skill_id>/SKILL.md` safe symlink.
+4. Resolve the full skill: if the `src_path` file (relative to the skills-bank cache) exists, read it. Otherwise run `skills-bank materialize --routing <path-to-this-routing.csv> <skill_id>`, then read the materialized file. If `src_url` is non-empty you may fetch it directly instead (auxiliary files such as scripts still require materialize).
 5. Follow that SKILL.md as the source of truth.
 
 ## Anti-Hallucination
 
 - NEVER guess skill behavior from description alone.
-- ALWAYS load the actual SKILL.md from src_path before acting.
+- ALWAYS load the actual SKILL.md (materialized cache file or src_url) before acting.
 - ALWAYS list related tools before making calls. This approach ensures more precise and less error-prone execution.
 - If ambiguous, present top 3 candidates to the user.
 "#, hub_name_str, hub_name_str, sub_hubs.len(), hub_name_str, table.trim());
@@ -1766,7 +1789,17 @@ fn write_review_band(
                 hub: s.hub.clone(),
                 sub_hub: s.sub_hub.clone(),
                 score,
-                src_path: normalize_src_path(repo_root, &s.path),
+                src_path: skill_src_path(repo_root, s),
+                src_url: if skill_is_remote(s) {
+                    s.src_url.clone()
+                } else {
+                    None
+                },
+                commit: if skill_is_remote(s) {
+                    s.commit.clone()
+                } else {
+                    None
+                },
             })
         })
         .collect::<Vec<_>>();
@@ -1864,7 +1897,9 @@ fn write_native_artifacts(
             .map(|s| RoutingRow {
                 skill_id: s.name.clone(),
                 description: sanitize_description(&s.description),
-                src_path: normalize_src_path(repo_root, &s.path),
+                src_path: skill_src_path(repo_root, s),
+                src_url: skill_routing_src_url(s),
+                commit: skill_routing_commit(s),
             })
             .collect::<Vec<_>>();
         write_csv_atomic(&subhub_dir.join("routing.csv"), &routing_rows)?;
@@ -1911,22 +1946,45 @@ fn write_native_artifacts(
                 "triggers": s.triggers,
                 "score": s.match_score,
                 "phase": s.phase,
-                "src_path": normalize_src_path(repo_root, &s.path)
+                "src_path": skill_src_path(repo_root, s),
+                "src_url": if skill_is_remote(s) { &s.src_url } else { &None },
+                "commit": if skill_is_remote(s) { &s.commit } else { &None }
             })).collect::<Vec<_>>()
         });
         write_json_atomic(&subhub_dir.join("skills-manifest.json"), &manifest_json)?;
 
         for s in &group_skills {
-            if let Some(skill_dir) = s.path.parent() {
+            // Remote skills link into their (possibly not yet materialized)
+            // cache dir; local skills link at their real directory under
+            // repo_root. Never pre-create the materialized target dir.
+            let skill_dir_abs = if let Some((repo, sha, rel_dir)) = remote_identity(s) {
+                gitcache::materialized_dir(
+                    &skills_bank_cache_dir(),
+                    &repo,
+                    &sha,
+                    &rel_dir,
+                )
+            } else if let Some(skill_dir) = s.path.parent() {
                 // : resolve to absolute so diff_paths can build portable relative symlink (repo_root + relative skill_dir)
-                let skill_dir_abs = if skill_dir.is_absolute() {
+                if skill_dir.is_absolute() {
                     skill_dir.to_path_buf()
                 } else {
                     repo_root.join(skill_dir)
-                };
-                let link_target = subhub_dir.join(&s.name);
-                if !link_target.exists() && !crate::utils::atomicity::is_link(&link_target) {
-                    let _ = crate::utils::atomicity::create_link_atomic(&skill_dir_abs, &link_target);
+                }
+            } else {
+                continue;
+            };
+            let link_target = subhub_dir.join(&s.name);
+            if !link_target.exists() && !crate::utils::atomicity::is_link(&link_target) {
+                if let Err(e) =
+                    crate::utils::atomicity::create_link_atomic(&skill_dir_abs, &link_target)
+                {
+                    eprintln!(
+                        "Warning: failed to create skill symlink {} -> {}: {}; continuing",
+                        link_target.display(),
+                        skill_dir_abs.display(),
+                        e
+                    );
                 }
             }
         }
@@ -2012,13 +2070,13 @@ description: |
 1. Match user request to a sub-hub from the table above.
 2. Open `<sub_hub>/routing.csv` in this directory.
 3. Find the `skill_id` row whose `description` best matches the task.
-4. Read the full skill from the `src_path` column (relative to repo root) or directly via `<sub_hub>/<skill_id>/SKILL.md` safe symlink.
+4. Resolve the full skill: if the `src_path` file (relative to the skills-bank cache) exists, read it. Otherwise run `skills-bank materialize --routing <path-to-this-routing.csv> <skill_id>`, then read the materialized file. If `src_url` is non-empty you may fetch it directly instead (auxiliary files such as scripts still require materialize).
 5. Follow that SKILL.md as the source of truth.
 
 ## Anti-Hallucination
 
 - NEVER guess skill behavior from description alone.
-- ALWAYS load the actual SKILL.md from src_path before acting.
+- ALWAYS load the actual SKILL.md (materialized cache file or src_url) before acting.
 - ALWAYS list related tools before making calls. This approach ensures more precise and less error-prone execution.
 - If ambiguous, present top 3 candidates to the user.
 "#, hub, hub, total_skills, entries.len(), hub, table.trim());
@@ -2101,11 +2159,13 @@ description: |
 1. Match user request to a high-level hub from the table above.
 2. Open `<hub>/SKILL.md` in this directory.
 3. Follow the instructions in that hub's router.
+4. Resolve the full skill: if the `src_path` file (relative to the skills-bank cache) exists, read it. Otherwise run `skills-bank materialize --routing <path-to-this-routing.csv> <skill_id>`, then read the materialized file. If `src_url` is non-empty you may fetch it directly instead (auxiliary files such as scripts still require materialize).
+5. Follow that SKILL.md as the source of truth.
 
 ## Anti-Hallucination Guardrails (11 HUBS ONLY)
 
 - NEVER guess skill behavior from description alone.
-- ALWAYS load the actual SKILL.md from src_path before acting.
+- ALWAYS load the actual SKILL.md (materialized cache file or src_url) before acting.
 - ALWAYS list related tools before making calls. This approach ensures more precise and less error-prone execution.
 - If ambiguous, present top 3 candidates to the user.
 "#, total_master_skills, hub_info.len(), master_table.trim());
@@ -2138,6 +2198,13 @@ fn write_csv_atomic<T: Serialize>(path: &Path, rows: &[T]) -> Result<(), SkillMa
 }
 
 fn resolve_repo_dir(repo_root: &Path, repo_name: &str) -> PathBuf {
+    // Remote repos live in the shared cache; the lock snapshot only reads
+    // git info from there, so fall back to the old local paths when absent.
+    let cache_clone = gitcache::index_clone_dir(&skills_bank_cache_dir(), repo_name);
+    if cache_clone.exists() {
+        return cache_clone;
+    }
+
     let lib_dir = repo_root.join("lib").join(repo_name);
     if lib_dir.exists() {
         return lib_dir;
@@ -2167,6 +2234,56 @@ fn skill_repo_name(skill_path: &Path) -> Option<String> {
     }
 
     None
+}
+
+/// Parent directory of a remote skill's repo-relative path
+/// (`skills/demo/SKILL.md` -> `skills/demo`, `SKILL.md` -> ``).
+fn skill_rel_dir(skill: &SkillMetadata) -> Option<String> {
+    let rel = skill.rel_path.as_deref()?.trim().replace('\\', "/");
+    match rel.rfind('/') {
+        Some(idx) => Some(rel[..idx].to_string()),
+        None => Some(String::new()),
+    }
+}
+
+/// `(repo_name, commit, rel_dir)` for a remote (cache-sourced) skill.
+fn remote_identity(skill: &SkillMetadata) -> Option<(String, String, String)> {
+    Some((
+        skill.repo_name.clone()?,
+        skill.commit.clone()?,
+        skill_rel_dir(skill)?,
+    ))
+}
+
+fn skill_is_remote(skill: &SkillMetadata) -> bool {
+    remote_identity(skill).is_some()
+}
+
+/// `src_path` for routing/manifest artifacts: the cache-relative
+/// materialized path for remote rows, the repo-relative path for local
+/// `src/` rows (unchanged).
+fn skill_src_path(repo_root: &Path, skill: &SkillMetadata) -> String {
+    if let Some((repo, sha, rel_dir)) = remote_identity(skill) {
+        gitcache::materialized_src_path(&repo, &sha, &rel_dir)
+    } else {
+        normalize_src_path(repo_root, &skill.path)
+    }
+}
+
+fn skill_routing_src_url(skill: &SkillMetadata) -> String {
+    if skill_is_remote(skill) {
+        skill.src_url.clone().unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+fn skill_routing_commit(skill: &SkillMetadata) -> String {
+    if skill_is_remote(skill) {
+        skill.commit.clone().unwrap_or_default()
+    } else {
+        String::new()
+    }
 }
 
 fn normalize_src_path(repo_root: &Path, path: &Path) -> String {
