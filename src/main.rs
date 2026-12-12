@@ -8,6 +8,7 @@ use skills_bank::components::native_pipeline::{
 use skills_bank::components::diagnostics::Diagnostics;
 use skills_bank::components::fetcher::Fetcher;
 use skills_bank::components::manifest::{RepoManifest, Repository};
+use skills_bank::components::materialize::{materialize_from_routing, routing_skill_ids};
 use skills_bank::components::pinlock::PIN_LOCK_FILE_NAME;
 use skills_bank::components::CommandResult;
 use skills_bank::utils::paths::skills_bank_cache_dir;
@@ -191,10 +192,21 @@ async fn main() {
 }
 
 async fn run() -> Result<()> {
+    let args: Vec<String> = env::args().collect();
+
+    // `materialize` is handled before repo-root discovery: with `--routing`
+    // (or SKILLS_BANK_ROUTING_CSV) it must work from any directory, e.g. a
+    // synced copy of skills-aggregated outside the skills-bank project.
+    if args.len() >= 2 && args[1] == "materialize" {
+        let rest = args[2..].to_vec();
+        let result = tokio::task::spawn_blocking(move || run_materialize_command(&rest))
+            .await
+            .map_err(|e| anyhow::anyhow!("materialize task failed: {e}"))?;
+        return result;
+    }
+
     let repo_root = discover_repo_root()?;
     let config_path = config_path(&repo_root);
-
-    let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         // Default to non-interactive 'run' behavior when no args provided.
         let config = ensure_config(&repo_root, &config_path)?;
@@ -343,6 +355,7 @@ fn print_help() {
     println!("    skills-bank list               # list all aggregated skills");
     println!("    skills-bank list <hub>         # list skills in a specific hub (ai, business, etc)");
     println!("    skills-bank search <query>     # search for skills by name or description");
+    println!("    skills-bank materialize [--routing <path>] [--all] <skill_id>...  # materialize skill(s) into the shared cache");
     println!("    skills-bank cleanup-legacy     # one-time cleanup of legacy repo caches into lib/");
     println!("    skills-bank add-repo <URL>     # add repo then run targeted pipeline");
     println!("    skills-bank doctor             # run diagnostics");
@@ -350,6 +363,124 @@ fn print_help() {
     println!("    skills-bank tui                # (archived - use non-interactive commands instead)");
     println!("    skills-bank --help");
     println!("    skills-bank --version");
+}
+
+const MATERIALIZE_USAGE: &str =
+    "Usage: skills-bank materialize [--routing <path>] [--all] <skill_id>...";
+
+fn print_materialize_help() {
+    println!("{MATERIALIZE_USAGE}");
+    println!("Materialize skill(s) from a routing.csv into the shared skills-bank cache.");
+    println!("Prints the materialized path per skill; exits 1 on the first error.");
+    println!();
+    println!("OPTIONS:");
+    println!("    --routing <path>   routing.csv to resolve skill_ids from (else $SKILLS_BANK_ROUTING_CSV, else the first match under <repo>/skills-aggregated)");
+    println!("    --all              materialize every row of the routing file (or of every routing.csv under skills-aggregated)");
+    println!("    --help, -h         show this help");
+}
+
+fn find_routing_files(repo_root: &Path) -> Vec<PathBuf> {
+    let base = repo_root.join("skills-aggregated");
+    if !base.is_dir() {
+        return Vec::new();
+    }
+    let mut files: Vec<PathBuf> = WalkDir::new(&base)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file() && e.file_name() == "routing.csv")
+        .map(|e| e.path().to_path_buf())
+        .collect();
+    files.sort();
+    files
+}
+
+fn run_materialize_command(args: &[String]) -> Result<()> {
+    let mut routing: Option<PathBuf> = None;
+    let mut all = false;
+    let mut skill_ids: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--routing" {
+            i += 1;
+            let value = args
+                .get(i)
+                .ok_or_else(|| anyhow::anyhow!("--routing requires a path\n{MATERIALIZE_USAGE}"))?;
+            routing = Some(PathBuf::from(value));
+        } else if let Some(value) = arg.strip_prefix("--routing=") {
+            routing = Some(PathBuf::from(value));
+        } else if arg == "--all" {
+            all = true;
+        } else if arg == "--help" || arg == "-h" {
+            print_materialize_help();
+            return Ok(());
+        } else if arg.starts_with('-') {
+            bail!("Unknown materialize option: {arg}\n{MATERIALIZE_USAGE}");
+        } else {
+            skill_ids.push(arg.clone());
+        }
+        i += 1;
+    }
+
+    let explicit_routing = routing.or_else(|| {
+        env::var("SKILLS_BANK_ROUTING_CSV")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+    });
+    let cache_dir = skills_bank_cache_dir();
+
+    if !all && skill_ids.is_empty() {
+        bail!("{MATERIALIZE_USAGE}");
+    }
+
+    // Project-local routing search is only needed without an explicit file.
+    let local_files: Vec<PathBuf> = if explicit_routing.is_none() {
+        find_routing_files(&discover_repo_root()?)
+    } else {
+        Vec::new()
+    };
+
+    let print_dest = |dest: &Path| println!("{}", dest.display());
+
+    if all {
+        let files: Vec<PathBuf> = explicit_routing.map_or(local_files, |p| vec![p]);
+        if files.is_empty() {
+            bail!("No routing.csv found under skills-aggregated; run 'skills-bank aggregate' first");
+        }
+        for file in &files {
+            for skill_id in routing_skill_ids(file)? {
+                let dest = materialize_from_routing(file, &skill_id, &cache_dir)?;
+                print_dest(&dest);
+            }
+        }
+        return Ok(());
+    }
+
+    for skill_id in &skill_ids {
+        let dest = if let Some(file) = &explicit_routing {
+            materialize_from_routing(file, skill_id, &cache_dir)?
+        } else {
+            // First routing.csv (sorted) containing the skill_id wins.
+            let file = local_files
+                .iter()
+                .find(|f| {
+                    routing_skill_ids(f)
+                        .map(|ids| ids.contains(skill_id))
+                        .unwrap_or(false)
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "skill_id '{skill_id}' not found in any of the {} routing.csv file(s) under skills-aggregated",
+                        local_files.len()
+                    )
+                })?;
+            materialize_from_routing(file, skill_id, &cache_dir)?
+        };
+        print_dest(&dest);
+    }
+    Ok(())
 }
 
 fn run_setup_wizard(_repo_root: &Path) -> Result<SetupConfig> {
