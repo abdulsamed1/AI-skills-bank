@@ -235,15 +235,16 @@ The implementation therefore provides useful per-operation staging and link-safe
 
 ## 9. Diagnostics and release checks
 
-The `doctor` command runs the checks registered by `src/components/diagnostics.rs`. The diagnostics inspect configuration, cache/output presence, schemas, routing structures, and related repository conditions.
+The `doctor` command runs the checks registered by `src/components/diagnostics.rs`. The generated-artifact checks validate the native output under `skills-aggregated/`: per-sub-hub `routing.csv` headers and required fields (non-empty `skill_id`, `description`, and `src_path`; unique `skill_id` per file), the generated `AGENTS.md`, hub routers and their sub-hub links in both directions (links to nonexistent hubs/sub-hubs fail), generated hub/sub-hub directories against the canonical registry in `rules.rs` (plus the generator's `general` fallback sub-hub for regrouped small sub-hubs), source-path resolution, and agreement between `subhub-index.json` and the routing files. The `doctor` command exits non-zero when any check fails (health score below 100%). They do not depend on the optional legacy `hub-manifests.csv` output.
 
 The `release-gate` command:
-1. Runs diagnostics and requires a health score of 100.
-2. Requires `docs/cli-parity-checklist.md`.
-3. Fails if the checklist contains unchecked `- [ ]` items.
-4. Runs `cargo test`.
+1. Runs diagnostics and requires every registered check to pass (health score 100%).
+2. Requires `docs/cli-parity-checklist.md` to contain at least one actual Markdown task-list item and no unchecked task items.
+3. Ignores task-like examples inside fenced code blocks, HTML comments, and indented code blocks, and rejects unclosed fences or comments. Counts unordered (`-`, `*`, `+`), ordered (`1.`, `2)`), blockquote-prefixed (`> - [ ]`), and tab-separated (`-\t[ ]`) task items.
+4. Runs `cargo test` from the CLI package directory.
+5. Reports only that these local checks passed; it does not claim production rollout readiness.
 
-This is a local command-level gate. Its presence does not by itself establish that a release workflow or deployment pipeline has run successfully.
+This remains a local command-level gate. It does not by itself establish cross-platform release coverage, package integrity, installation behavior, or deployment readiness.
 
 ## 10. Module map
 

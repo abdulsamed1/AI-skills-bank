@@ -280,7 +280,12 @@ async fn run() -> Result<()> {
             run_add_repo_pipeline(&repo_root, &config_path, &mut config, &repo_url).await?;
         }
         "doctor" => {
-            let _ = run_doctor(&repo_root)?;
+            let result = run_doctor(&repo_root)?;
+            if let CommandResult::Doctor { health_score, .. } = result {
+                if health_score < 100 {
+                    bail!("Doctor found failing checks (health score: {health_score}%)");
+                }
+            }
         }
         "release-gate" | "gate" => {
             run_release_gate(&repo_root)?;
@@ -339,7 +344,7 @@ fn print_help() {
     println!("    skills-bank cleanup-legacy     # one-time cleanup of legacy repo caches into lib/");
     println!("    skills-bank add-repo <URL>     # add repo then run targeted pipeline");
     println!("    skills-bank doctor             # run diagnostics");
-    println!("    skills-bank release-gate       # enforce production readiness checks");
+    println!("    skills-bank release-gate       # run local diagnostics, checklist, and cargo test checks");
     println!("    skills-bank tui                # (archived - use non-interactive commands instead)");
     println!("    skills-bank --help");
     println!("    skills-bank --version");
@@ -901,6 +906,113 @@ fn run_doctor(repo_root: &Path) -> Result<CommandResult> {
     Ok(result)
 }
 
+
+fn checklist_task_counts(content: &str) -> (usize, usize, bool) {
+    let mut total = 0usize;
+    let mut unchecked = 0usize;
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_html_comment = false;
+
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if let Some((marker, length)) = fence {
+            let closing_len = trimmed.chars().take_while(|ch| *ch == marker).count();
+            if closing_len >= length && trimmed[closing_len..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+
+        let mut visible = String::new();
+        let mut rest = line;
+        loop {
+            if in_html_comment {
+                if let Some(end) = rest.find("-->") {
+                    in_html_comment = false;
+                    rest = &rest[end + 3..];
+                } else {
+                    break;
+                }
+            } else if let Some(start) = rest.find("<!--") {
+                visible.push_str(&rest[..start]);
+                rest = &rest[start + 4..];
+                in_html_comment = true;
+            } else {
+                visible.push_str(rest);
+                break;
+            }
+        }
+
+        // Lines indented by 4+ spaces (or a tab) are indented code-block
+        // examples, not task items.
+        if visible.starts_with("    ") || visible.starts_with('\t') {
+            continue;
+        }
+
+        let mut visible_trimmed = visible.trim_start();
+        // Strip blockquote prefixes: "> - [ ] ...", ">> - [ ] ...".
+        while let Some(rest) = visible_trimmed.strip_prefix('>') {
+            visible_trimmed = rest.strip_prefix([' ', '\t']).unwrap_or(rest).trim_start();
+        }
+
+        let marker = visible_trimmed.chars().next();
+        if marker == Some('`') || marker == Some('~') {
+            let marker = marker.unwrap();
+            let marker_len = visible_trimmed.chars().take_while(|ch| *ch == marker).count();
+            if marker_len >= 3 {
+                fence = Some((marker, marker_len));
+                continue;
+            }
+        }
+
+        // Task marker: bullet (`-`, `*`, `+`) or ordered (`1.`, `2)`),
+        // then space/tab separator(s), then `[ ]` / `[x]` / `[X]`.
+        let task = visible_trimmed.as_bytes();
+        let marker_end = if !task.is_empty() && matches!(task[0], b'-' | b'*' | b'+') {
+            1
+        } else {
+            let digits = task.iter().take_while(|ch| ch.is_ascii_digit()).count();
+            if digits == 0 || digits >= task.len() || !matches!(task[digits], b'.' | b')') {
+                continue;
+            }
+            digits + 1
+        };
+        let mut bracket = marker_end;
+        while bracket < task.len() && matches!(task[bracket], b' ' | b'\t') {
+            bracket += 1;
+        }
+        if bracket == marker_end
+            || task.get(bracket) != Some(&b'[')
+            || task.get(bracket + 2) != Some(&b']')
+            || !matches!(task.get(bracket + 1), Some(b' ' | b'x' | b'X'))
+            || (task.len() > bracket + 3 && !task[bracket + 3].is_ascii_whitespace())
+        {
+            continue;
+        }
+
+        total += 1;
+        if task[bracket + 1] == b' ' {
+            unchecked += 1;
+        }
+    }
+
+    (total, unchecked, in_html_comment || fence.is_some())
+}
+
+fn validate_parity_checklist(content: &str) -> Result<usize> {
+    let (total, unchecked, malformed) = checklist_task_counts(content);
+    if malformed {
+        bail!("Release gate failed: parity checklist contains an unclosed code fence or HTML comment");
+    }
+    if total == 0 {
+        bail!("Release gate failed: parity checklist contains no Markdown task items");
+    }
+    if unchecked > 0 {
+        bail!("Release gate failed: parity checklist has {} unchecked item(s)", unchecked);
+    }
+    Ok(total)
+}
+
 fn run_release_gate(repo_root: &Path) -> Result<()> {
     println!("\n=== skills-bank release gate ===");
 
@@ -927,12 +1039,9 @@ fn run_release_gate(repo_root: &Path) -> Result<()> {
 
     let checklist = fs::read_to_string(&checklist_path)
         .with_context(|| format!("Failed to read {}", checklist_path.display()))?;
-    if checklist.contains("- [ ]") {
-        bail!(
-            "Release gate failed: parity checklist has unchecked items ({})",
-            checklist_path.display()
-        );
-    }
+    let checklist_items = validate_parity_checklist(&checklist)
+        .with_context(|| format!("Invalid parity checklist: {}", checklist_path.display()))?;
+    println!("[OK] Parity checklist: {} completed item(s)", checklist_items);
 
     let cli_dir = if repo_root.join("Cargo.toml").exists() {
         repo_root.to_path_buf()
@@ -957,7 +1066,7 @@ fn run_release_gate(repo_root: &Path) -> Result<()> {
         bail!("Release gate failed: cargo test returned non-zero status");
     }
 
-    println!("[OK] Release gate passed. CLI is ready for production rollout.");
+    println!("[OK] Release gate passed: local diagnostics, parity checklist, and cargo tests passed.");
     Ok(())
 }
 
@@ -1405,5 +1514,58 @@ fn tool_by_key(key: &str) -> Option<&'static ToolDef> {
     TOOL_DEFS.iter().find(|t| t.key == key)
 }
 
+#[cfg(test)]
+mod release_gate_tests {
+    use super::*;
 
+    #[test]
+    fn checklist_parser_ignores_fenced_code_and_html_comments() {
+        let fence = '`'.to_string().repeat(3);
+        let content = format!(
+            "# CLI parity\n- [x] Real completed item.\n\nExample:\n{}markdown\n- [ ] This is only an example.\n{}\n<!--\n{}\n- [ ] This is inside an HTML comment.\n-->\n",
+            fence, fence, fence
+        );
+        assert_eq!(checklist_task_counts(&content), (1, 0, false));
+        assert!(validate_parity_checklist(&content).is_ok());
+    }
+
+    #[test]
+    fn checklist_parser_counts_supported_bullets_and_open_items() {
+        let content = "- [x] first\n* [X] second\n+ [ ] third\n";
+        assert_eq!(checklist_task_counts(content), (3, 1, false));
+        assert!(validate_parity_checklist(content).unwrap_err().to_string().contains("1 unchecked"));
+    }
+
+    #[test]
+    fn checklist_rejects_unclosed_code_fences_and_comments() {
+        let fence = '`'.to_string().repeat(3);
+        assert!(validate_parity_checklist(&format!("- [x] done\n{}md\n- [ ] hidden", fence)).is_err());
+        assert!(validate_parity_checklist("- [x] done\n<!-- unclosed comment").is_err());
+    }
+
+    #[test]
+    fn checklist_counts_ordered_blockquote_and_tab_task_forms() {
+        let content = "1. [ ] ordered unchecked\n> - [ ] quoted unchecked\n-\t[ ] tab unchecked\n2) [x] ordered done\n- [x] plain done\n";
+        assert_eq!(checklist_task_counts(content), (5, 3, false));
+        assert!(validate_parity_checklist(content)
+            .unwrap_err()
+            .to_string()
+            .contains("3 unchecked"));
+    }
+
+    #[test]
+    fn checklist_ignores_indented_code_block_examples() {
+        let content = "    - [ ] indented example\n- [x] real done\n";
+        assert_eq!(checklist_task_counts(content), (1, 0, false));
+        assert!(validate_parity_checklist(content).is_ok());
+    }
+
+    #[test]
+    fn checklist_rejects_empty_or_example_only_documents() {
+        assert!(validate_parity_checklist("# Checklist\nNo tasks yet.").is_err());
+        let fence = '`'.to_string().repeat(3);
+        let content = format!("{}md\n- [ ] example\n{}", fence, fence);
+        assert!(validate_parity_checklist(&content).is_err());
+    }
+}
 
