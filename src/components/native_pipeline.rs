@@ -1815,16 +1815,115 @@ fn write_review_band(
     write_json_atomic(&output_dir.join("review-band.json"), &payload)
 }
 
+fn staging_dir_for(output_dir: &Path) -> PathBuf {
+    let Some(file_name) = output_dir.file_name() else {
+        return PathBuf::from(format!(
+            "{}.stage-{}",
+            output_dir.display(),
+            std::process::id()
+        ));
+    };
+    let stage_name = format!("{}.stage-{}", file_name.to_string_lossy(), std::process::id());
+    match output_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(stage_name),
+        _ => PathBuf::from(stage_name),
+    }
+}
+
+fn remove_path_best_effort(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
+fn remove_stale_stage_dirs(output_dir: &Path) {
+    let Some(file_name) = output_dir.file_name() else {
+        return;
+    };
+    let prefix = format!("{}.stage-", file_name.to_string_lossy());
+    let parent = output_dir.parent().unwrap_or_else(|| Path::new("."));
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            remove_path_best_effort(&entry.path());
+        }
+    }
+}
+
+/// Publish a fully written staging directory over `dest` by rename swap: the
+/// old `dest` (if any) moves aside to a sibling trash dir, `stage` takes its
+/// place, and the trash is removed. A missing `stage` is an error and leaves
+/// `dest` untouched; if the stage rename fails mid-swap, the trash is
+/// best-effort restored to `dest`.
+pub fn publish_output_dir(stage: &Path, dest: &Path) -> Result<(), SkillManageError> {
+    if std::fs::symlink_metadata(stage).is_err() {
+        return Err(SkillManageError::ConfigError(format!(
+            "Staging output missing: {}",
+            stage.display()
+        )));
+    }
+
+    if std::fs::symlink_metadata(dest).is_err() {
+        std::fs::rename(stage, dest)?;
+        return Ok(());
+    }
+
+    let trash = dest.with_extension(format!("old-{}", std::process::id()));
+    remove_path_best_effort(&trash);
+    std::fs::rename(dest, &trash)?;
+    match std::fs::rename(stage, dest) {
+        Ok(()) => {
+            remove_path_best_effort(&trash);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::rename(&trash, dest);
+            Err(e.into())
+        }
+    }
+}
+
 fn write_native_artifacts(
     repo_root: &Path,
     output_dir: &Path,
     skills: &[SkillMetadata],
 ) -> Result<(), SkillManageError> {
-    if output_dir.exists() {
-        std::fs::remove_dir_all(output_dir)?;
+    // Write everything into a staging sibling first and publish by rename
+    // swap, so any failure before publish leaves the previous output intact.
+    // (`load_existing_assignments` in `aggregate_to_output` already read the
+    // old published output before this point.)
+    let stage_dir = staging_dir_for(output_dir);
+    remove_stale_stage_dirs(output_dir);
+    if let Err(e) = std::fs::create_dir_all(&stage_dir) {
+        remove_path_best_effort(&stage_dir);
+        return Err(e.into());
     }
-    std::fs::create_dir_all(output_dir)?;
+    let result = write_native_artifacts_inner(repo_root, &stage_dir, skills)
+        .and_then(|()| publish_output_dir(&stage_dir, output_dir));
+    if result.is_err() {
+        remove_path_best_effort(&stage_dir);
+    }
+    result
+}
 
+fn write_native_artifacts_inner(
+    repo_root: &Path,
+    output_dir: &Path,
+    skills: &[SkillMetadata],
+) -> Result<(), SkillManageError> {
     let mut grouped: BTreeMap<(String, String), Vec<SkillMetadata>> = BTreeMap::new();
     for skill in skills {
         if skill.hub == "excluded" {

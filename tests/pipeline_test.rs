@@ -377,3 +377,94 @@ fn test_sync_cleanup_removes_stale_link_temp_sibling() -> Result<(), Box<dyn std
 
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_aggregate_keeps_previous_output() {
+    // Publish a good output with a sentinel file first.
+    let (root, output, cache, _sha) = run_remote_aggregate().await;
+    let sentinel = output.join("sentinel.txt");
+    fs::write(&sentinel, "keep-me").unwrap();
+
+    // Bogus-sha pin (Task 3 systemic case): zero sha + origin removed.
+    let mut pins = PinLock::load(root.path()).unwrap();
+    pins.repos.get_mut("demo-repo").unwrap().sha = "0".repeat(40);
+    pins.save(root.path()).unwrap();
+    fs::remove_dir_all(root.path().join("origin")).unwrap();
+
+    let result = {
+        let _guard = PipelineEnvGuard::with_cache(&cache);
+        aggregate_to_output(root.path(), &output, None, false, false).await
+    };
+    assert!(result.is_err(), "bogus-sha aggregate must fail: {result:?}");
+    assert_eq!(
+        fs::read_to_string(&sentinel).unwrap(),
+        "keep-me",
+        "previous output must survive a failed aggregate"
+    );
+
+    let leftovers: Vec<PathBuf> = fs::read_dir(root.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().contains(".stage-"))
+                .unwrap_or(false)
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "no .stage-* dirs may remain: {leftovers:?}");
+}
+
+#[test]
+fn publish_replaces_dest_and_missing_stage_is_error() {
+    let root = tempdir().unwrap();
+    let dest = root.path().join("skills-aggregated");
+    fs::create_dir_all(&dest).unwrap();
+    fs::write(dest.join("sentinel.txt"), "old").unwrap();
+    fs::write(dest.join("obsolete.txt"), "obsolete").unwrap();
+
+    // Missing stage: Err, dest untouched.
+    let missing_stage = root.path().join("skills-aggregated.stage-999999");
+    assert!(
+        publish_output_dir(&missing_stage, &dest).is_err(),
+        "missing stage must be an error"
+    );
+    assert_eq!(fs::read_to_string(dest.join("sentinel.txt")).unwrap(), "old");
+    assert!(dest.join("obsolete.txt").exists());
+
+    // Real stage: dest becomes exactly the stage contents, stage is gone.
+    let stage = root.path().join("skills-aggregated.stage-123");
+    fs::create_dir_all(&stage).unwrap();
+    fs::write(stage.join("sentinel.txt"), "new").unwrap();
+    fs::write(stage.join("new.txt"), "new-file").unwrap();
+
+    publish_output_dir(&stage, &dest).unwrap();
+    assert!(!stage.exists(), "stage must be consumed by publish");
+    assert_eq!(fs::read_to_string(dest.join("sentinel.txt")).unwrap(), "new");
+    assert_eq!(fs::read_to_string(dest.join("new.txt")).unwrap(), "new-file");
+    assert!(
+        !dest.join("obsolete.txt").exists(),
+        "publish must replace dest wholesale"
+    );
+
+    let trash: Vec<PathBuf> = fs::read_dir(root.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().contains(".old-"))
+                .unwrap_or(false)
+        })
+        .collect();
+    assert!(trash.is_empty(), "no trash siblings may remain: {trash:?}");
+
+    // Fresh dest: stage publishes when dest does not exist yet.
+    let dest2 = root.path().join("fresh-output");
+    let stage2 = root.path().join("fresh-output.stage-123");
+    fs::create_dir_all(&stage2).unwrap();
+    fs::write(stage2.join("a.txt"), "a").unwrap();
+    publish_output_dir(&stage2, &dest2).unwrap();
+    assert!(!stage2.exists());
+    assert_eq!(fs::read_to_string(dest2.join("a.txt")).unwrap(), "a");
+}
