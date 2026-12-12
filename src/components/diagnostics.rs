@@ -42,6 +42,13 @@ fn generated_root() -> &'static Path {
     Path::new("skills-aggregated")
 }
 
+/// Fallback sub-hub the native pipeline emits per hub when
+/// `SKILL_MANAGE_MIN_SKILLS_PER_SUBHUB > 1` regroups under-populated
+/// sub-hubs (see `native_pipeline::regroup_small_subhubs`). It is not in
+/// the canonical registry in `rules.rs`, but it is legitimate generated
+/// output, so validation accepts it for any registered hub.
+const GENERAL_FALLBACK_SUBHUB: &str = "general";
+
 fn routing_files(root: &Path) -> Result<Vec<PathBuf>, String> {
     if !root.is_dir() {
         return Err(format!("generated output directory is missing: {}", root.display()));
@@ -275,7 +282,9 @@ fn validate_routing_coverage(root: &Path) -> Result<usize, String> {
             if sub_entry.path().join("SKILL.md").is_file() {
                 continue;
             }
-            if !definition.sub_hubs.contains_key(subhub.as_str()) {
+            if subhub != GENERAL_FALLBACK_SUBHUB
+                && !definition.sub_hubs.contains_key(subhub.as_str())
+            {
                 return Err(format!("unknown generated sub-hub: {hub}/{subhub}"));
             }
             if !sub_entry.path().join("routing.csv").is_file() {
@@ -316,7 +325,7 @@ fn validate_subhub_index(root: &Path) -> Result<(), String> {
 
         let definition = SUB_HUB_DEFINITIONS.get(hub)
             .ok_or_else(|| format!("subhub-index contains unknown hub: {hub}"))?;
-        if !definition.sub_hubs.contains_key(subhub) {
+        if subhub != GENERAL_FALLBACK_SUBHUB && !definition.sub_hubs.contains_key(subhub) {
             return Err(format!("subhub-index contains unknown sub-hub: {hub}/{subhub}"));
         }
         let expected_path = format!("{hub}/{subhub}");
@@ -1123,6 +1132,33 @@ mod tests {
         assert!(validate_subhub_index(root)
             .unwrap_err()
             .contains("frontend/web-frameworks/routing.csv"));
+    }
+
+    #[test]
+    fn coverage_accepts_general_fallback_subhub() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_routing(
+            &root.join("frontend/general/routing.csv"),
+            &[("fallback-skill", "Fallback skill", "src/fallback/SKILL.md")],
+        );
+        assert_eq!(validate_routing_coverage(root).unwrap(), 1);
+    }
+
+    #[test]
+    fn subhub_index_accepts_general_fallback_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_routing(
+            &root.join("frontend/general/routing.csv"),
+            &[("fallback-skill", "Fallback skill", "src/fallback/SKILL.md")],
+        );
+        fs::write(
+            root.join("subhub-index.json"),
+            r#"{"subhubs":[{"hub":"frontend","sub_hub":"general","skills_count":1,"path":"frontend/general"}]}"#,
+        )
+        .unwrap();
+        assert!(validate_subhub_index(root).is_ok());
     }
 }
 

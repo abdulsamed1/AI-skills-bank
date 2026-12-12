@@ -280,7 +280,12 @@ async fn run() -> Result<()> {
             run_add_repo_pipeline(&repo_root, &config_path, &mut config, &repo_url).await?;
         }
         "doctor" => {
-            let _ = run_doctor(&repo_root)?;
+            let result = run_doctor(&repo_root)?;
+            if let CommandResult::Doctor { health_score, .. } = result {
+                if health_score < 100 {
+                    bail!("Doctor found failing checks (health score: {health_score}%)");
+                }
+            }
         }
         "release-gate" | "gate" => {
             run_release_gate(&repo_root)?;
