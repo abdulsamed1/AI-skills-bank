@@ -1,6 +1,7 @@
 pub mod aggregator;
 pub mod diagnostics;
 pub mod fetcher;
+pub mod gitcache;
 pub mod manifest;
 pub mod native_pipeline;
 pub mod pinlock;

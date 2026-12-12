@@ -1,0 +1,336 @@
+use crate::components::manifest::Repository;
+use crate::error::SkillManageError;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+/// Directory of the blobless index clone for `repo_name`:
+/// `<cache_dir>/repos/<repo_name>`.
+pub fn index_clone_dir(cache_dir: &Path, repo_name: &str) -> PathBuf {
+    cache_dir.join("repos").join(repo_name)
+}
+
+fn normalize_rel_dir(skill_rel_dir: &str) -> String {
+    let mut rel = skill_rel_dir.trim().replace('\\', "/");
+    while let Some(stripped) = rel.strip_prefix("./") {
+        rel = stripped.to_string();
+    }
+    let rel = rel.trim_matches('/').trim_end_matches('/');
+    if rel == "." {
+        String::new()
+    } else {
+        rel.to_string()
+    }
+}
+
+/// Directory a skill is materialized into:
+/// `<cache_dir>/materialized/<repo_name>@<sha>/<skill_rel_dir>`.
+pub fn materialized_dir(
+    cache_dir: &Path,
+    repo_name: &str,
+    sha: &str,
+    skill_rel_dir: &str,
+) -> PathBuf {
+    let base = cache_dir
+        .join("materialized")
+        .join(format!("{}@{}", repo_name, sha));
+    let rel = normalize_rel_dir(skill_rel_dir);
+    if rel.is_empty() {
+        base
+    } else {
+        base.join(rel)
+    }
+}
+
+/// Cache-relative `src_path` for a materialized skill:
+/// `materialized/<repo_name>@<sha>/<skill_rel_dir>/SKILL.md`.
+pub fn materialized_src_path(repo_name: &str, sha: &str, skill_rel_dir: &str) -> String {
+    let rel = normalize_rel_dir(skill_rel_dir);
+    if rel.is_empty() {
+        format!("materialized/{}@{}/SKILL.md", repo_name, sha)
+    } else {
+        format!("materialized/{}@{}/{}/SKILL.md", repo_name, sha, rel)
+    }
+}
+
+async fn git_output(args: &[String], cwd: &Path) -> Result<std::process::Output, SkillManageError> {
+    Ok(tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .await?)
+}
+
+async fn git_stdout(args: &[&str], cwd: &Path) -> Result<String, SkillManageError> {
+    let str_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let output = git_output(&str_args, cwd).await?;
+    if !output.status.success() {
+        return Err(SkillManageError::GitError(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+async fn is_partial_clone(clone_dir: &Path) -> bool {
+    if let Ok(filter) = git_stdout(
+        &["config", "--get", "remote.origin.partialclonefilter"],
+        clone_dir,
+    )
+    .await
+    {
+        if !filter.trim().is_empty() {
+            return true;
+        }
+    }
+    if let Ok(promisor) =
+        git_stdout(&["config", "--get", "remote.origin.promisor"], clone_dir).await
+    {
+        if promisor.trim() == "true" {
+            return true;
+        }
+    }
+    false
+}
+
+fn remove_path(path: &Path) -> Result<(), SkillManageError> {
+    if path.is_dir() {
+        std::fs::remove_dir_all(path)?;
+    } else if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Ensure a blobless index clone exists in the shared cache and is fetched.
+///
+/// Returns whether the clone is partial (blobless). When the clone is absent
+/// a blobless clone is attempted first; on any failure (after removing the
+/// partial clone directory) it retries without `--filter` and returns
+/// `partial = false` with a warning on stderr. A server that silently
+/// ignores `--filter` (exit 0, no partial-clone config) is likewise
+/// reported as a full clone. When the clone is already present it is
+/// fetched with `git fetch --depth 1 origin [<branch>]`.
+pub async fn ensure_index_clone(
+    cache_dir: &Path,
+    repo: &Repository,
+) -> Result<bool, SkillManageError> {
+    let repos_dir = cache_dir.join("repos");
+    std::fs::create_dir_all(&repos_dir)?;
+    let clone_dir = index_clone_dir(cache_dir, &repo.name);
+    let branch = repo
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty());
+
+    if clone_dir.join(".git").exists() {
+        let mut args = vec![
+            "fetch".to_string(),
+            "--depth".to_string(),
+            "1".to_string(),
+            "origin".to_string(),
+        ];
+        if let Some(b) = branch {
+            args.push(b.to_string());
+        }
+        let output = git_output(&args, &clone_dir).await?;
+        if !output.status.success() {
+            return Err(SkillManageError::GitError(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
+        return Ok(is_partial_clone(&clone_dir).await);
+    }
+
+    // Absent (or a stale non-repo directory): clone from scratch.
+    if clone_dir.exists() {
+        remove_path(&clone_dir)?;
+    }
+
+    let mut blobless_args = vec![
+        "clone".to_string(),
+        "--filter=blob:none".to_string(),
+        "--depth".to_string(),
+        "1".to_string(),
+        "--single-branch".to_string(),
+        "--no-tags".to_string(),
+        "--no-checkout".to_string(),
+    ];
+    if let Some(b) = branch {
+        blobless_args.push("--branch".to_string());
+        blobless_args.push(b.to_string());
+    }
+    blobless_args.push(repo.url.clone());
+    blobless_args.push(clone_dir.to_string_lossy().to_string());
+
+    // Clone with the process cwd so a relative `cache_dir` resolves the
+    // target directory as given (the parent `repos_dir` already exists).
+    let output = git_output(&blobless_args, Path::new(".")).await?;
+    if output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr_lower = stderr.to_ascii_lowercase();
+        if stderr_lower.contains("filtering not recognized")
+            || stderr_lower.contains("allowfilter")
+        {
+            // The server ignored the filter ("filtering not recognized by
+            // server, ignoring") yet exits 0 and still records partial-clone
+            // config, so config alone cannot detect this. Fall through to a
+            // clean full clone without --filter.
+            eprintln!(
+                "[WARN] Blobless clone for '{}' was not applied by the server ({}); falling back to full clone",
+                repo.name, stderr
+            );
+            if clone_dir.exists() {
+                remove_path(&clone_dir)?;
+            }
+        } else if is_partial_clone(&clone_dir).await {
+            return Ok(true);
+        } else {
+            eprintln!(
+                "[WARN] Blobless clone for '{}' was not applied by the server; using full clone (partial=false)",
+                repo.name
+            );
+            return Ok(false);
+        }
+    } else {
+        let first_stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if clone_dir.exists() {
+            remove_path(&clone_dir)?;
+        }
+        eprintln!(
+            "[WARN] Blobless clone for '{}' failed ({}); falling back to full clone",
+            repo.name, first_stderr
+        );
+    }
+
+    let mut full_args = vec![
+        "clone".to_string(),
+        "--depth".to_string(),
+        "1".to_string(),
+        "--single-branch".to_string(),
+        "--no-tags".to_string(),
+        "--no-checkout".to_string(),
+    ];
+    if let Some(b) = branch {
+        full_args.push("--branch".to_string());
+        full_args.push(b.to_string());
+    }
+    full_args.push(repo.url.clone());
+    full_args.push(clone_dir.to_string_lossy().to_string());
+
+    let output = git_output(&full_args, Path::new(".")).await?;
+    if output.status.success() {
+        return Ok(false);
+    }
+    if clone_dir.exists() {
+        let _ = remove_path(&clone_dir);
+    }
+    Err(SkillManageError::GitError(
+        String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    ))
+}
+
+/// Resolve the pin SHA for a repo after a fetch and retain it under
+/// `refs/skills-bank/pin/<sha>` so GC cannot prune the pinned commit.
+///
+/// Prefers `FETCH_HEAD` (set by the preceding `git fetch`) and falls back
+/// to `HEAD` for a freshly created clone, which has no `FETCH_HEAD`.
+pub async fn resolve_pin(cache_dir: &Path, repo_name: &str) -> Result<String, SkillManageError> {
+    let clone_dir = index_clone_dir(cache_dir, repo_name);
+    let sha = match git_stdout(&["rev-parse", "FETCH_HEAD"], &clone_dir).await {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => git_stdout(&["rev-parse", "HEAD"], &clone_dir).await?,
+    };
+    let ref_name = format!("refs/skills-bank/pin/{}", sha);
+    git_stdout(&["update-ref", &ref_name, &sha], &clone_dir).await?;
+    Ok(sha)
+}
+
+async fn verify_commit(clone_dir: &Path, verify_arg: &str) -> bool {
+    git_stdout(&["rev-parse", "--verify", verify_arg], clone_dir)
+        .await
+        .is_ok()
+}
+
+/// Ensure the objects for a pinned SHA are present in the index clone,
+/// fetching the SHA from origin if needed.
+pub async fn ensure_pin_objects(
+    cache_dir: &Path,
+    repo_name: &str,
+    url: &str,
+    sha: &str,
+) -> Result<(), SkillManageError> {
+    let clone_dir = index_clone_dir(cache_dir, repo_name);
+    if !clone_dir.join(".git").exists() {
+        return Err(SkillManageError::GitError(format!(
+            "index clone for '{}' not found at {}; run 'skills-bank fetch' first",
+            repo_name,
+            clone_dir.display()
+        )));
+    }
+
+    let verify_arg = format!("{}^{{commit}}", sha);
+
+    if verify_commit(&clone_dir, &verify_arg).await {
+        return Ok(());
+    }
+
+    let mut last_stderr = String::new();
+    for args in [
+        vec![
+            "fetch".to_string(),
+            "--depth".to_string(),
+            "1".to_string(),
+            "origin".to_string(),
+            sha.to_string(),
+        ],
+        vec![
+            "fetch".to_string(),
+            "origin".to_string(),
+            sha.to_string(),
+        ],
+    ] {
+        match git_output(&args, &clone_dir).await {
+            Ok(output) => {
+                last_stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if output.status.success() && verify_commit(&clone_dir, &verify_arg).await {
+                    return Ok(());
+                }
+            }
+            Err(e) => {
+                last_stderr = e.to_string();
+            }
+        }
+    }
+
+    Err(SkillManageError::GitError(format!(
+        "failed to fetch pinned objects for {}@{} from {}: {}",
+        repo_name, sha, url, last_stderr
+    )))
+}
+
+/// List `SKILL.md` files in the tree of `sha` in `clone_dir`, sorted.
+pub fn list_skill_files(clone_dir: &Path, sha: &str) -> Result<Vec<String>, SkillManageError> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(clone_dir)
+        .args(["ls-tree", "-r", "--name-only", sha])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(SkillManageError::GitError(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    let mut files: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .filter(|l| l == "SKILL.md" || l.ends_with("/SKILL.md"))
+        .collect();
+    files.sort();
+    Ok(files)
+}

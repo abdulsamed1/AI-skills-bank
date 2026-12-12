@@ -8,7 +8,9 @@ use skills_bank::components::native_pipeline::{
 use skills_bank::components::diagnostics::Diagnostics;
 use skills_bank::components::fetcher::Fetcher;
 use skills_bank::components::manifest::{RepoManifest, Repository};
+use skills_bank::components::pinlock::PIN_LOCK_FILE_NAME;
 use skills_bank::components::CommandResult;
+use skills_bank::utils::paths::skills_bank_cache_dir;
 use skills_bank::utils::progress::ProgressManager;
 use skills_bank::utils::theme::Theme;
 use std::collections::{HashMap, HashSet};
@@ -736,7 +738,12 @@ async fn run_fetch(repo_root: &Path, manifest: RepoManifest) -> Result<()> {
 
     let theme = Arc::new(Theme::new());
     let progress = Arc::new(ProgressManager::new(true, false, Arc::clone(&theme), None));
-    let fetcher = Fetcher::with_manifest(manifest, progress);
+    let mut fetcher = Fetcher::with_cache(
+        progress,
+        skills_bank_cache_dir(),
+        Some(repo_root.join(PIN_LOCK_FILE_NAME)),
+    );
+    fetcher.manifest = Some(manifest);
     let result = fetcher
         .fetch(false)
         .await
