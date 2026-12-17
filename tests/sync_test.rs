@@ -140,13 +140,18 @@ fn sync_rewrite_accepts_materialized_and_absolute_cache_paths()
     let header = rewritten.lines().next().unwrap_or_default();
     assert_eq!(header, "skill_id,description,src_path,src_url,commit");
 
-    // Materialized cache-relative rows are accepted as-is (the absolute
-    // cache rewrite is a later task) and src_url/commit pass through.
+    // Materialized cache-relative rows rewrite to the absolute cache path;
+    // src_url/commit pass through untouched.
     assert!(
-        rewritten.contains(
-            "materialized/demo-repo@abc123/skills/demo/SKILL.md,https://raw.githubusercontent.com/Owner/Repo/abc123/skills/demo/SKILL.md,abc123"
-        ),
-        "materialized row must be left cache-relative with src_url untouched:\n{rewritten}"
+        rewritten.contains(&format!(
+            "{}/materialized/demo-repo@abc123/skills/demo/SKILL.md,https://raw.githubusercontent.com/Owner/Repo/abc123/skills/demo/SKILL.md,abc123",
+            cache_str
+        )),
+        "materialized row must rewrite to absolute cache path with src_url untouched:\n{rewritten}"
+    );
+    assert!(
+        !rewritten.contains(",materialized/demo-repo@"),
+        "cache-relative materialized src_path must not remain:\n{rewritten}"
     );
     assert!(
         !rewritten.contains(&format!("{}/materialized/demo-repo@", root_str)),

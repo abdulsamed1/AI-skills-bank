@@ -1,13 +1,17 @@
 use crate::components::aggregator::rules::{SUB_HUB_DEFINITIONS, VALID_HUBS};
+use crate::components::gitcache;
 use crate::components::manifest::RepoManifest;
+use crate::components::pinlock::{PinLock, PIN_LOCK_FILE_NAME};
 use crate::components::CommandResult;
 use crate::error::SkillManageError;
+use crate::utils::paths::skills_bank_cache_dir;
 use crossterm::style::{Color, Stylize};
 use minijinja::{context, Environment};
 use rayon::prelude::*;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Serialize)]
@@ -22,7 +26,10 @@ pub struct DiagnosticIssue {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum DiagnosticStatus {
-    Pass,
+    Pass {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     Warn {
         issues: Vec<DiagnosticIssue>,
         fix: String,
@@ -69,7 +76,7 @@ fn validate_routing_csv(path: &Path) -> Result<usize, String> {
         .map_err(|error| format!("cannot open CSV: {error}"))?;
     let headers = reader.headers()
         .map_err(|error| format!("cannot read CSV header: {error}"))?;
-    let expected = ["skill_id", "description", "src_path"];
+    let expected = ["skill_id", "description", "src_path", "src_url", "commit"];
     let actual_headers = headers.iter().collect::<Vec<_>>();
     if actual_headers.len() != expected.len()
         || expected.iter().enumerate().any(|(index, expected)| actual_headers[index] != *expected)
@@ -385,7 +392,7 @@ impl Check for ManifestExistsCheck {
         let path = Path::new("config.json");
         if path.exists() {
             match RepoManifest::load(path) {
-                Ok(_) => DiagnosticStatus::Pass,
+                Ok(_) => DiagnosticStatus::Pass { note: None },
                 Err(e) => DiagnosticStatus::Fail {
                     issues: vec![DiagnosticIssue {
                         description: format!("Found but unparseable: {}", e),
@@ -413,27 +420,156 @@ impl Check for ManifestExistsCheck {
     }
 }
 
-// 2. Source Directory Check
-struct SourceDirCheck;
-impl Check for SourceDirCheck {
-    fn name(&self) -> &str {
-        "Repository Cache (lib/)"
+fn pinned_sha_verifiable(clone_dir: &Path, sha: &str) -> bool {
+    let sha = sha.trim();
+    if sha.is_empty() {
+        return false;
     }
-    fn run(&self) -> DiagnosticStatus {
-        if Path::new("lib").is_dir() {
-            DiagnosticStatus::Pass
+    Command::new("git")
+        .arg("-C")
+        .arg(clone_dir)
+        .arg("rev-parse")
+        .arg("--verify")
+        .arg(format!("{}^{{commit}}", sha))
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+const FETCH_FIX: &str = "Run 'skills-bank fetch'";
+
+fn repository_cache_status(project_root: &Path, cache_dir: &Path) -> DiagnosticStatus {
+    let lock_path = project_root.join(PIN_LOCK_FILE_NAME);
+    if lock_path.exists() {
+        let lock = match PinLock::load(project_root) {
+            Ok(lock) => lock,
+            Err(error) => {
+                return DiagnosticStatus::Fail {
+                    issues: vec![DiagnosticIssue {
+                        description: format!("Failed to read pin lock {}: {error}", lock_path.display()),
+                        location: Some(lock_path.display().to_string()),
+                        current: None,
+                        should_be: Some("A readable pin lock listing pinned repositories".to_string()),
+                        why: "Pinned repositories cannot be verified against the cache without a readable pin lock".to_string(),
+                    }],
+                    fix: FETCH_FIX.to_string(),
+                };
+            }
+        };
+        if lock.repos.is_empty() {
+            return DiagnosticStatus::Pass {
+                note: Some("no remote repos configured".to_string()),
+            };
+        }
+        let missing: Vec<String> = lock
+            .repos
+            .values()
+            .filter(|pinned| {
+                let clone_dir = gitcache::index_clone_dir(cache_dir, &pinned.name);
+                !clone_dir.join(".git").exists()
+                    || !pinned_sha_verifiable(&clone_dir, &pinned.sha)
+            })
+            .map(|pinned| pinned.name.clone())
+            .collect();
+        if missing.is_empty() {
+            DiagnosticStatus::Pass { note: None }
         } else {
             DiagnosticStatus::Fail {
                 issues: vec![DiagnosticIssue {
-                    description: "lib/ directory not found".to_string(),
-                    location: None,
-                    current: None,
-                    should_be: Some("lib/ directory containing git clones".to_string()),
-                    why: "The source directory acts as a local cache for all skills".to_string(),
+                    description: format!(
+                        "{} pinned repositories are missing from the cache: {}",
+                        missing.len(),
+                        missing.join(", ")
+                    ),
+                    location: Some(cache_dir.join("repos").display().to_string()),
+                    current: Some(format!("Missing: {}", missing.join(", "))),
+                    should_be: Some("Every pinned repository has a cache index clone with the pinned sha".to_string()),
+                    why: "Aggregate reads skills from the shared cache index clones at the pinned shas".to_string(),
                 }],
-                fix: "Run 'fetch' to download skills".to_string(),
+                fix: FETCH_FIX.to_string(),
             }
         }
+    } else {
+        match RepoManifest::load(&project_root.join("config.json")) {
+            Ok(manifest) if manifest.repositories.is_empty() => DiagnosticStatus::Pass {
+                note: Some("no remote repos configured".to_string()),
+            },
+            Ok(manifest) => {
+                let names: Vec<String> = manifest
+                    .repositories
+                    .iter()
+                    .map(|repo| repo.name.clone())
+                    .collect();
+                DiagnosticStatus::Fail {
+                    issues: vec![DiagnosticIssue {
+                        description: format!(
+                            "No pin lock found at {}; configured repositories have no pinned cache clones: {}",
+                            lock_path.display(),
+                            names.join(", ")
+                        ),
+                        location: Some(lock_path.display().to_string()),
+                        current: Some(format!("Missing pin lock for repositories: {}", names.join(", "))),
+                        should_be: Some("A pin lock with cache index clones for every configured repository".to_string()),
+                        why: "Aggregate reads skills from the shared cache index clones at the pinned shas".to_string(),
+                    }],
+                    fix: FETCH_FIX.to_string(),
+                }
+            }
+            Err(error) => DiagnosticStatus::Fail {
+                issues: vec![DiagnosticIssue {
+                    description: format!(
+                        "No pin lock found at {} and configured repositories cannot be determined: {error}",
+                        lock_path.display()
+                    ),
+                    location: Some(lock_path.display().to_string()),
+                    current: None,
+                    should_be: Some("A pin lock with cache index clones for every configured repository".to_string()),
+                    why: "Aggregate reads skills from the shared cache index clones at the pinned shas".to_string(),
+                }],
+                fix: FETCH_FIX.to_string(),
+            },
+        }
+    }
+}
+
+// 2. Repository Cache Check
+struct RepositoryCacheCheck;
+impl Check for RepositoryCacheCheck {
+    fn name(&self) -> &str {
+        "Repository Cache"
+    }
+    fn run(&self) -> DiagnosticStatus {
+        repository_cache_status(Path::new("."), &skills_bank_cache_dir())
+    }
+}
+
+fn legacy_lib_status(project_root: &Path) -> DiagnosticStatus {
+    if project_root.join("lib").is_dir() {
+        DiagnosticStatus::Pass {
+            note: Some(
+                "lib/ is no longer used; delete it to reclaim space (aggregate now reads from the cache)"
+                    .to_string(),
+            ),
+        }
+    } else {
+        DiagnosticStatus::Pass {
+            note: Some("not present".to_string()),
+        }
+    }
+}
+
+// 2b. Legacy lib/ Directory Check (informational PASS; must not lower health)
+struct LegacyLibCheck;
+impl Check for LegacyLibCheck {
+    fn name(&self) -> &str {
+        "Legacy lib/ directory"
+    }
+    fn run(&self) -> DiagnosticStatus {
+        legacy_lib_status(Path::new("."))
     }
 }
 
@@ -481,7 +617,7 @@ impl Check for CsvSchemaCheck {
                     description: error,
                     location: Some(path.display().to_string()),
                     current: None,
-                    should_be: Some("skill_id,description,src_path".to_string()),
+                    should_be: Some("skill_id,description,src_path,src_url,commit".to_string()),
                     why: "Consumers require the generated routing schema and resolvable source identifiers".to_string(),
                 });
                 if issues.len() == 10 {
@@ -491,7 +627,7 @@ impl Check for CsvSchemaCheck {
         }
 
         if issues.is_empty() {
-            DiagnosticStatus::Pass
+            DiagnosticStatus::Pass { note: None }
         } else {
             DiagnosticStatus::Fail {
                 issues,
@@ -501,7 +637,7 @@ impl Check for CsvSchemaCheck {
     }
 }
 
-// 4. Repo Integrity Check (Parallel)
+// 4. Repo Integrity Check: every configured repository has a cache index clone.
 struct RepoIntegrityCheck;
 impl Check for RepoIntegrityCheck {
     fn name(&self) -> &str {
@@ -525,26 +661,31 @@ impl Check for RepoIntegrityCheck {
             }
         };
 
+        let cache_dir = skills_bank_cache_dir();
         let missing: Vec<String> = manifest
             .repositories
             .par_iter()
-            .filter(|repo| !Path::new("lib").join(&repo.name).exists())
+            .filter(|repo| {
+                !gitcache::index_clone_dir(&cache_dir, &repo.name)
+                    .join(".git")
+                    .exists()
+            })
             .map(|repo| repo.name.clone())
             .collect();
 
         if missing.is_empty() {
-            DiagnosticStatus::Pass
+            DiagnosticStatus::Pass { note: None }
         } else {
             DiagnosticStatus::Fail {
                 issues: vec![DiagnosticIssue {
                     description: format!("{} missing repositories", missing.len()),
-                    location: Some("lib/ directory".to_string()),
+                    location: Some(cache_dir.join("repos").display().to_string()),
                     current: Some(format!("Missing: {}", missing.join(", "))),
-                    should_be: Some("All repos from manifest present in lib/".to_string()),
+                    should_be: Some("All repos from manifest present in the cache (repos/<name>)".to_string()),
                     why: "Skills must be locally cached before they can be synchronized or routed"
                         .to_string(),
                 }],
-                fix: "Run 'fetch' to download missing repos".to_string(),
+                fix: FETCH_FIX.to_string(),
             }
         }
     }
@@ -559,7 +700,7 @@ impl Check for MasterRouterCheck {
 
     fn run(&self) -> DiagnosticStatus {
         match validate_master_router(generated_root()) {
-            Ok(()) => DiagnosticStatus::Pass,
+            Ok(()) => DiagnosticStatus::Pass { note: None },
             Err(error) => DiagnosticStatus::Fail {
                 issues: vec![DiagnosticIssue {
                     description: error,
@@ -585,7 +726,7 @@ impl Check for V11SubHubRoutingCheck {
         match validate_routing_coverage(generated_root()) {
             Ok(count) => {
                 let _ = count;
-                DiagnosticStatus::Pass
+                DiagnosticStatus::Pass { note: None }
             }
             Err(error) => DiagnosticStatus::Fail {
                 issues: vec![DiagnosticIssue {
@@ -601,16 +742,31 @@ impl Check for V11SubHubRoutingCheck {
     }
 }
 
-/// Validate that every `src_path` in the given routing files resolves to an
-/// existing file under `base`. Returns the number of validated rows.
-fn validate_routing_src_paths(files: &[PathBuf], base: &Path) -> Result<usize, String> {
+/// Validate `src_path` values in the given routing files.
+///
+/// Remote rows (non-empty `commit`) must have a `materialized/` cache-relative
+/// `src_path`, and a non-empty `src_url` must contain `/<commit>/`; a remote
+/// row whose materialized file is not yet under `cache_dir` is counted as
+/// unmaterialized rather than broken. Local rows (empty `commit`) keep
+/// repo-root-relative resolution under `base`. Returns
+/// `(total_paths, unmaterialized)` on success.
+fn validate_routing_src_paths(
+    files: &[PathBuf],
+    base: &Path,
+    cache_dir: &Path,
+) -> Result<(usize, usize), String> {
     #[derive(serde::Deserialize)]
     struct RoutingPathRow {
         skill_id: String,
         src_path: String,
+        #[serde(default)]
+        src_url: String,
+        #[serde(default)]
+        commit: String,
     }
 
     let mut total_paths = 0usize;
+    let mut unmaterialized = 0usize;
     let mut broken = Vec::new();
     for file in files {
         let mut reader = match csv::Reader::from_path(file) {
@@ -620,6 +776,18 @@ fn validate_routing_src_paths(files: &[PathBuf], base: &Path) -> Result<usize, S
                 continue;
             }
         };
+        let headers: Vec<String> = match reader.headers() {
+            Ok(headers) => headers.iter().map(|header| header.to_string()).collect(),
+            Err(error) => {
+                broken.push(format!("{}: unreadable CSV header ({error})", file.display()));
+                continue;
+            }
+        };
+        if !headers.iter().any(|header| header.trim() == "commit") {
+            return Err(
+                "routing.csv uses old schema; re-run fetch && aggregate && sync".to_string(),
+            );
+        }
         for row in reader.deserialize::<RoutingPathRow>() {
             let row = match row {
                 Ok(row) => row,
@@ -634,7 +802,36 @@ fn validate_routing_src_paths(files: &[PathBuf], base: &Path) -> Result<usize, S
                 broken.push(format!("{}: empty src_path for {}", file.display(), row.skill_id));
                 continue;
             }
-            if !base.join(source).is_file() {
+            let normalized = source.replace('\\', "/");
+            let commit = row.commit.trim();
+            let src_url = row.src_url.trim();
+            let is_remote = !commit.is_empty() || normalized.starts_with("materialized/");
+            if is_remote {
+                if !commit.is_empty()
+                    && !src_url.is_empty()
+                    && !src_url.contains(&format!("/{commit}/"))
+                {
+                    broken.push(format!(
+                        "{} -> {}: src_url for {} does not contain /{commit}/",
+                        file.display(),
+                        src_url,
+                        row.skill_id
+                    ));
+                    continue;
+                }
+                if !normalized.starts_with("materialized/") {
+                    broken.push(format!(
+                        "{} -> {}: remote row for {} must have a materialized/ src_path",
+                        file.display(),
+                        source,
+                        row.skill_id
+                    ));
+                    continue;
+                }
+                if !cache_dir.join(&normalized).is_file() {
+                    unmaterialized += 1;
+                }
+            } else if !base.join(source).is_file() {
                 broken.push(format!("{} -> {}", row.skill_id, source));
             }
         }
@@ -644,7 +841,7 @@ fn validate_routing_src_paths(files: &[PathBuf], base: &Path) -> Result<usize, S
         broken.push("routing files contain no source-path rows".to_string());
     }
     if broken.is_empty() {
-        Ok(total_paths)
+        Ok((total_paths, unmaterialized))
     } else {
         let shown = broken.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
         let extra = if broken.len() > 8 {
@@ -696,8 +893,16 @@ impl Check for V12RoutingSrcPathCheck {
             };
         }
 
-        match validate_routing_src_paths(&files, Path::new(".")) {
-            Ok(_) => DiagnosticStatus::Pass,
+        match validate_routing_src_paths(&files, Path::new("."), &skills_bank_cache_dir()) {
+            Ok((_total, unmaterialized)) => DiagnosticStatus::Pass {
+                note: if unmaterialized > 0 {
+                    Some(format!(
+                        "{unmaterialized} unmaterialized routing row(s) (materialized on demand via 'skills-bank materialize')"
+                    ))
+                } else {
+                    None
+                },
+            },
             Err(error) => DiagnosticStatus::Fail {
                 issues: vec![DiagnosticIssue {
                     description: error.clone(),
@@ -721,7 +926,7 @@ impl Check for ClassificationIntegrityCheck {
 
     fn run(&self) -> DiagnosticStatus {
         match validate_subhub_index(generated_root()) {
-            Ok(()) => DiagnosticStatus::Pass,
+            Ok(()) => DiagnosticStatus::Pass { note: None },
             Err(error) => DiagnosticStatus::Fail {
                 issues: vec![DiagnosticIssue {
                     description: error,
@@ -746,7 +951,8 @@ impl Diagnostics {
     pub fn run_all(&self) -> Result<CommandResult, SkillManageError> {
         let checks: Vec<Box<dyn Check>> = vec![
             Box::new(ManifestExistsCheck),
-            Box::new(SourceDirCheck),
+            Box::new(RepositoryCacheCheck),
+            Box::new(LegacyLibCheck),
             Box::new(CsvSchemaCheck),
             Box::new(MasterRouterCheck),
             Box::new(V11SubHubRoutingCheck),
@@ -802,7 +1008,8 @@ impl Diagnostics {
 ---
 ### {{ check_name }}
 **Status:** {% if status.type == 'PASS' %}✅ PASS{% elif status.type == 'WARN' %}⚠️ WARNING{% else %}❌ CRITICAL{% endif %}
-
+{% if status.type == 'PASS' and status.note is defined and status.note %}**Note:** {{ status.note }}
+{% endif %}
 {% if status.type != 'PASS' %}
 **Issues Found:**
 {% for issue in status.issues %}
@@ -895,9 +1102,18 @@ mod tests {
     fn write_routing(path: &Path, rows: &[(&str, &str, &str)]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut file = fs::File::create(path).unwrap();
-        writeln!(file, "skill_id,description,src_path").unwrap();
+        writeln!(file, "skill_id,description,src_path,src_url,commit").unwrap();
         for (id, description, source) in rows {
-            writeln!(file, "{id},{description},{source}").unwrap();
+            writeln!(file, "{id},{description},{source},,").unwrap();
+        }
+    }
+
+    fn write_routing_full(path: &Path, rows: &[(&str, &str, &str, &str, &str)]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = fs::File::create(path).unwrap();
+        writeln!(file, "skill_id,description,src_path,src_url,commit").unwrap();
+        for (id, description, source, url, commit) in rows {
+            writeln!(file, "{id},{description},{source},{url},{commit}").unwrap();
         }
     }
 
@@ -917,7 +1133,7 @@ mod tests {
         assert!(validate_routing_csv(&wrong).unwrap_err().contains("expected headers"));
 
         let empty_source = temp.path().join("empty-source.csv");
-        fs::write(&empty_source, "skill_id,description,src_path\nskill,description,\n").unwrap();
+        fs::write(&empty_source, "skill_id,description,src_path,src_url,commit\nskill,description,,,\n").unwrap();
         assert!(validate_routing_csv(&empty_source).unwrap_err().contains("empty src_path"));
     }
 
@@ -970,7 +1186,7 @@ mod tests {
         let empty_description = temp.path().join("empty-description.csv");
         fs::write(
             &empty_description,
-            "skill_id,description,src_path\nsample-skill,,lib/sample/SKILL.md\n",
+            "skill_id,description,src_path,src_url,commit\nsample-skill,,lib/sample/SKILL.md,,\n",
         )
         .unwrap();
         assert!(validate_routing_csv(&empty_description)
@@ -980,7 +1196,7 @@ mod tests {
         let duplicate = temp.path().join("duplicate.csv");
         fs::write(
             &duplicate,
-            "skill_id,description,src_path\nsample-skill,First,lib/a/SKILL.md\nsample-skill,Second,lib/b/SKILL.md\n",
+            "skill_id,description,src_path,src_url,commit\nsample-skill,First,lib/a/SKILL.md,,\nsample-skill,Second,lib/b/SKILL.md,,\n",
         )
         .unwrap();
         assert!(validate_routing_csv(&duplicate)
@@ -1082,6 +1298,7 @@ mod tests {
     fn routing_src_paths_resolve_against_base() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
+        let cache = base.join("cache");
         fs::create_dir_all(base.join("lib/sample")).unwrap();
         fs::write(base.join("lib/sample/SKILL.md"), "# sample\n").unwrap();
         let routing = base.join("out/routing.csv");
@@ -1089,27 +1306,269 @@ mod tests {
             &routing,
             &[("sample-skill", "Sample", "lib/sample/SKILL.md")],
         );
-        assert_eq!(validate_routing_src_paths(&[routing], base).unwrap(), 1);
+        assert_eq!(
+            validate_routing_src_paths(&[routing], base, &cache).unwrap(),
+            (1, 0)
+        );
     }
 
     #[test]
     fn routing_src_paths_report_missing_and_reject_zero_rows() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
+        let cache = base.join("cache");
         let missing = base.join("out/routing.csv");
         write_routing(
             &missing,
             &[("ghost-skill", "Ghost", "lib/missing/SKILL.md")],
         );
-        assert!(validate_routing_src_paths(&[missing], base)
+        assert!(validate_routing_src_paths(&[missing], base, &cache)
             .unwrap_err()
             .contains("lib/missing/SKILL.md"));
 
         let empty = base.join("empty/routing.csv");
         write_routing(&empty, &[]);
-        assert!(validate_routing_src_paths(&[empty], base)
+        assert!(validate_routing_src_paths(&[empty], base, &cache)
             .unwrap_err()
             .contains("no source-path rows"));
+    }
+
+    #[test]
+    fn routing_src_paths_unmaterialized_remote_row_does_not_fail() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let cache = base.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let routing = base.join("out/routing.csv");
+        write_routing_full(
+            &routing,
+            &[(
+                "remote-skill",
+                "Remote",
+                "materialized/demo-repo@abc123/skills/demo/SKILL.md",
+                "https://raw.githubusercontent.com/Owner/demo-repo/abc123/skills/demo/SKILL.md",
+                "abc123",
+            )],
+        );
+        // Not yet materialized: counted as unmaterialized, not a failure.
+        assert_eq!(
+            validate_routing_src_paths(&[routing.clone()], base, &cache).unwrap(),
+            (1, 1)
+        );
+
+        // Once materialized under the cache it is fully fine.
+        let materialized = cache.join("materialized/demo-repo@abc123/skills/demo");
+        fs::create_dir_all(&materialized).unwrap();
+        fs::write(materialized.join("SKILL.md"), "# demo\n").unwrap();
+        assert_eq!(
+            validate_routing_src_paths(&[routing], base, &cache).unwrap(),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn routing_src_paths_old_schema_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let cache = base.join("cache");
+        let routing = base.join("out/routing.csv");
+        fs::create_dir_all(routing.parent().unwrap()).unwrap();
+        fs::write(
+            &routing,
+            "skill_id,description,src_path\ndemo,Demo,src/demo/SKILL.md\n",
+        )
+        .unwrap();
+        let error = validate_routing_src_paths(&[routing], base, &cache).unwrap_err();
+        assert!(
+            error.contains("routing.csv uses old schema; re-run fetch && aggregate && sync"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn routing_src_paths_remote_url_must_contain_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let cache = base.join("cache");
+        let routing = base.join("out/routing.csv");
+        write_routing_full(
+            &routing,
+            &[(
+                "remote-skill",
+                "Remote",
+                "materialized/demo-repo@abc123/skills/demo/SKILL.md",
+                "https://raw.githubusercontent.com/Owner/demo-repo/deadbeef/skills/demo/SKILL.md",
+                "abc123",
+            )],
+        );
+        let error = validate_routing_src_paths(&[routing], base, &cache).unwrap_err();
+        assert!(error.contains("remote-skill"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn routing_src_paths_remote_row_must_be_materialized_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let cache = base.join("cache");
+        let routing = base.join("out/routing.csv");
+        write_routing_full(
+            &routing,
+            &[(
+                "remote-skill",
+                "Remote",
+                "src/demo/SKILL.md",
+                "",
+                "abc123",
+            )],
+        );
+        let error = validate_routing_src_paths(&[routing], base, &cache).unwrap_err();
+        assert!(error.contains("materialized"), "unexpected error: {error}");
+    }
+
+    fn init_git_repo(path: &Path) -> String {
+        fs::create_dir_all(path).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "doctor-test@example.com"]);
+        git(&["config", "user.name", "Doctor Test"]);
+        fs::write(path.join("SKILL.md"), "# demo\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        git(&["rev-parse", "HEAD"])
+    }
+
+    fn write_pin_lock(project: &Path, repo_name: &str, sha: &str) {
+        let mut repos = std::collections::BTreeMap::new();
+        repos.insert(
+            repo_name.to_string(),
+            crate::components::pinlock::PinnedRepo {
+                name: repo_name.to_string(),
+                url: "https://example.com/demo-repo.git".to_string(),
+                branch: None,
+                sha: sha.to_string(),
+                partial: false,
+            },
+        );
+        PinLock { version: 1, repos }.save(project).unwrap();
+    }
+
+    #[test]
+    fn repository_cache_passes_when_pinned_clone_verifiable() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let cache = temp.path().join("cache");
+        fs::create_dir_all(&project).unwrap();
+        let sha = init_git_repo(&cache.join("repos/demo-repo"));
+        write_pin_lock(&project, "demo-repo", &sha);
+
+        let status = repository_cache_status(&project, &cache);
+        assert!(
+            matches!(status, DiagnosticStatus::Pass { .. }),
+            "expected PASS, got {status:?}"
+        );
+    }
+
+    #[test]
+    fn repository_cache_fails_when_clone_missing_and_lists_repo() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let cache = temp.path().join("cache");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        write_pin_lock(&project, "demo-repo", &"a".repeat(40));
+
+        let status = repository_cache_status(&project, &cache);
+        match status {
+            DiagnosticStatus::Fail { issues, fix } => {
+                let text = issues
+                    .iter()
+                    .map(|issue| format!("{} {}", issue.description, issue.current.as_deref().unwrap_or_default()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(text.contains("demo-repo"), "missing repo not listed: {text}");
+                assert!(
+                    fix.contains("Run 'skills-bank fetch'"),
+                    "unexpected fix hint: {fix}"
+                );
+            }
+            other => panic!("expected FAIL, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repository_cache_without_lock_fails_only_when_config_has_repos() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let cache = temp.path().join("cache");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join("config.json"),
+            r#"{"repositories":[{"name":"demo-repo","url":"https://example.com/demo-repo.git","branch":null}]}"#,
+        )
+        .unwrap();
+
+        let status = repository_cache_status(&project, &cache);
+        match status {
+            DiagnosticStatus::Fail { issues, fix } => {
+                let text = issues
+                    .iter()
+                    .map(|issue| issue.description.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(text.contains("demo-repo"), "missing repo not listed: {text}");
+                assert!(
+                    fix.contains("Run 'skills-bank fetch'"),
+                    "unexpected fix hint: {fix}"
+                );
+            }
+            other => panic!("expected FAIL, got {other:?}"),
+        }
+
+        fs::write(project.join("config.json"), r#"{"repositories":[]}"#).unwrap();
+        match repository_cache_status(&project, &cache) {
+            DiagnosticStatus::Pass { note } => {
+                assert_eq!(note.as_deref(), Some("no remote repos configured"));
+            }
+            other => panic!("expected PASS, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_lib_check_passes_with_warning_text_when_present() {
+        let temp = tempfile::tempdir().unwrap();
+        let present = temp.path().to_path_buf();
+        fs::create_dir_all(present.join("lib")).unwrap();
+        match legacy_lib_status(&present) {
+            DiagnosticStatus::Pass { note } => {
+                assert_eq!(
+                    note.as_deref(),
+                    Some("lib/ is no longer used; delete it to reclaim space (aggregate now reads from the cache)")
+                );
+            }
+            other => panic!("expected PASS-with-warning-text, got {other:?}"),
+        }
+
+        let absent = temp.path().join("absent");
+        fs::create_dir_all(&absent).unwrap();
+        match legacy_lib_status(&absent) {
+            DiagnosticStatus::Pass { note } => {
+                assert_eq!(note.as_deref(), Some("not present"));
+            }
+            other => panic!("expected PASS, got {other:?}"),
+        }
     }
 
     #[test]

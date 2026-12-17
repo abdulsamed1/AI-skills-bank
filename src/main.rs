@@ -358,7 +358,7 @@ fn print_help() {
     println!("    skills-bank list <hub>         # list skills in a specific hub (ai, business, etc)");
     println!("    skills-bank search <query>     # search for skills by name or description");
     println!("    skills-bank materialize [--routing <path>] [--all] <skill_id>...  # materialize skill(s) into the shared cache");
-    println!("    skills-bank cleanup-legacy     # one-time cleanup of legacy repo caches into lib/");
+    println!("    skills-bank cleanup-legacy     # clean legacy src/repos duplicates; lib/ is deprecated (never auto-deleted)");
     println!("    skills-bank add-repo <URL>     # add repo then run targeted pipeline");
     println!("    skills-bank doctor             # run diagnostics");
     println!("    skills-bank release-gate       # run local diagnostics, checklist, and cargo test checks");
@@ -885,6 +885,12 @@ async fn run_fetch(repo_root: &Path, manifest: RepoManifest) -> Result<()> {
     Ok(())
 }
 
+fn print_legacy_lib_notice(repo_root: &Path) {
+    if repo_root.join("lib").is_dir() {
+        println!("lib/ is no longer used by fetch/aggregate (remote cache). After a successful aggregate you can delete it manually: rm -rf lib");
+    }
+}
+
 fn run_cleanup_legacy_duplicates(repo_root: &Path) -> Result<()> {
     let lib_root = repo_root.join("lib");
     if !lib_root.is_dir() {
@@ -896,6 +902,7 @@ fn run_cleanup_legacy_duplicates(repo_root: &Path) -> Result<()> {
     let has_legacy_root = legacy_roots.iter().any(|root| root.is_dir());
     if !has_legacy_root {
         println!("  cleanup: no legacy repo cache directories found (src/ or repos/).");
+        print_legacy_lib_notice(repo_root);
         return Ok(());
     }
 
@@ -988,6 +995,7 @@ fn run_cleanup_legacy_duplicates(repo_root: &Path) -> Result<()> {
         }
     }
 
+    print_legacy_lib_notice(repo_root);
     Ok(())
 }
 

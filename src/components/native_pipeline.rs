@@ -1292,6 +1292,7 @@ fn infer_repo_root_from_output(source_root: &Path) -> PathBuf {
 fn rewrite_routing_csv_to_absolute(
     source_root: &Path,
     target_root: &Path,
+    cache_dir: &Path,
 ) -> Result<usize, SkillManageError> {
     let repo_root = infer_repo_root_from_output(source_root);
     let mut updated_files = 0usize;
@@ -1334,9 +1335,11 @@ fn rewrite_routing_csv_to_absolute(
 
             let normalized_src = src.replace('\\', "/");
             if normalized_src.starts_with("materialized/") {
-                // Cache-relative remote rows are accepted as-is here; their
-                // absolute rewrite against the cache dir lands with the
-                // `cache_dir` parameter of this function (later task).
+                // Cache-relative remote rows rewrite against the shared cache.
+                let absolute = cache_dir.join(normalized_src.replace('/', "\\"));
+                let normalized = absolute.to_string_lossy().replace('\\', "/");
+                row.src_path = normalized;
+                changed = true;
                 rows.push(row);
                 continue;
             }
@@ -1601,7 +1604,7 @@ pub fn sync_output_to_targets(
         }
 
         if rewrite_absolute && used_copy {
-            rewrite_routing_csv_to_absolute(source_root, target)?;
+            rewrite_routing_csv_to_absolute(source_root, target, &skills_bank_cache_dir())?;
         }
         
         let _ = ensure_main_hub_routers(target);
