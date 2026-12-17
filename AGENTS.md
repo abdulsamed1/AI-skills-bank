@@ -12,7 +12,7 @@ description: |
 
 1. Open `skills-aggregated/AGENTS.md` — pick hub from 4 (business, code-quality, frontend, server-side)
 2. Open `skills-aggregated/<hub>/SKILL.md` — pick sub-hub (16 total, not 122)
-3. Open `skills-aggregated/<hub>/<sub-hub>/routing.csv` — find `skill_id` by description, read `src_path` (points to `lib/.../SKILL.md`) or symlink `<sub-hub>/<skill_id>/SKILL.md`
+3. Open `skills-aggregated/<hub>/<sub-hub>/routing.csv` — find `skill_id` by description, read `src_path` (cache-relative materialized path — run `skills-bank materialize --routing <this routing.csv> <skill_id>` if not yet downloaded) or `src_url`, or symlink `<sub-hub>/<skill_id>/SKILL.md`
 
 ## Opencode Native (if synced)
 

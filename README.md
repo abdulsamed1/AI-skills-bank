@@ -43,7 +43,7 @@
 2. **Deduplicates** exact name/description matches and can run an additional LLM-based semantic duplicate check.
 3. **Classifies** skills into 4 domain hubs and 16 sub-hubs using keyword rules and LLM classification.
 4. **Routes** generated skills to configured AI-agent directories.
-5. **Maintains** a local source-repository cache in `lib/`; repository updates are initiated through the CLI pipeline.
+5. **Maintains** a shared blobless repository cache outside the project (`~/.cache/skills-bank`, or `$SKILLS_BANK_CACHE_DIR`); `fetch` pins each repository's SHA in `.skills-bank.lock.json`, and `aggregate` reads skills from the pinned trees instead of project-local clones.
 
 The number of collected and retained skills depends on the repositories configured by the user.
 
@@ -60,7 +60,7 @@ The number of collected and retained skills depends on the repositories configur
 ## ✨ Features
 
 ### Aggregation & Deduplication
-- **Parallel Cloning**: Shallow clones repositories with up to four fetch tasks running concurrently.
+- **Parallel Fetch**: Blobless-clones repositories into the shared cache (`repos/<name>`) with up to four fetch tasks running concurrently, and pins each HEAD SHA in `.skills-bank.lock.json`.
 - **Smart Deduplication**: Removes exact case-insensitive name/description duplicates; an additional LLM semantic-deduplication pass evaluates candidate pairs selected by token overlap.
 - **Incremental Updates**: Checks for remote updates with `git fetch --depth 1` and compares `HEAD` with `FETCH_HEAD` before pulling an updated repository.
 - **Legacy Migration**: Provides an explicit `cleanup-legacy` command for cleaning legacy repository directories.
@@ -136,11 +136,22 @@ cargo build --release
 
 The repository includes a `config.json` file. Review its repository list and sync settings before running the pipeline. The interactive `setup` command is currently archived and is not a working setup wizard.
 
+Repositories are no longer cloned into a project-local `lib/` directory. `fetch` downloads them into the shared skills-bank cache (`$SKILLS_BANK_CACHE_DIR`, else `$XDG_CACHE_HOME/skills-bank`, else `~/.cache/skills-bank`) and records each pinned SHA in `.skills-bank.lock.json`. Any existing `lib/` is legacy and can be deleted manually once a fresh `aggregate` succeeds.
+
 ### 3. Fetch and Aggregate Skills
 
 ```bash
 ./target/release/skills-bank fetch
 ./target/release/skills-bank aggregate
+```
+
+`fetch` creates blobless index clones under `<cache>/repos/<name>` (full clone fallback when the server refuses filters) and writes the pin lock. `aggregate` enumerates the pinned trees, reads `SKILL.md` blobs on demand, and emits 5-column routing rows (`skill_id,description,src_path,src_url,commit`): remote rows use a cache-relative `materialized/<repo>@<sha>/...` `src_path` plus the pinned `commit` (and a raw `src_url` for GitHub origins), while local `src/` skills keep repo-relative paths.
+
+Generated skill symlinks point into the cache's `materialized/` directory, which does not exist until the skill is downloaded on demand — so links dangle by design right after `aggregate`. Materialize a skill (works from any directory given a routing file, e.g. a synced copy of `skills-aggregated/`):
+
+```bash
+./target/release/skills-bank materialize --routing skills-aggregated/<hub>/<sub-hub>/routing.csv <skill_id>
+./target/release/skills-bank doctor
 ```
 
 ### 4. Preview and Apply Sync
@@ -166,8 +177,9 @@ If the preview is correct, run:
 | Command | Purpose | When to Use |
 |---------|---------|-------------|
 | `run` | Fetch configured repositories, aggregate skills, then sync them | Run the complete pipeline |
-| `fetch` | Clone or update configured source repositories | Refresh the local repository cache |
-| `aggregate` | Process cached skills and generate the aggregated output | After fetching repositories |
+| `fetch` | Fetch configured repositories into the shared cache (blobless clones under `$SKILLS_BANK_CACHE_DIR/repos/`, default `~/.cache/skills-bank`) and pin their SHAs in `.skills-bank.lock.json` | Refresh the shared repository cache |
+| `aggregate` | Process pinned cached skills (and local `src/`) and generate the aggregated output | After fetching repositories |
+| `materialize [--routing <path>] [--all] <skill_id>` | Extract skill(s) named in a routing.csv into the shared cache (`materialized/<repo>@<sha>/...`), including auxiliary files; works from any directory with `--routing` | When a routed skill is not yet downloaded; follow up with the dangling skill symlinks |
 | `sync` | Distribute aggregated skills to configured AI tool directories; supports `--dry-run` | Preview first, then apply changes |
 | `add-repo <URL>` | Add a repository to the configuration and run its targeted pipeline | Onboarding a source repository |
 | `list [hub]` | List aggregated skills, optionally filtered by hub | Browse generated output |
@@ -221,8 +233,8 @@ flowchart TD
     Env[".env<br/>LLM provider settings and credentials"]
 
     Fetch["fetch<br/>clone or update repositories"]
-    Cache["lib/<br/>local source-repository cache"]
-    Scan["Aggregator<br/>scan src/ and lib/ for SKILL.md"]
+    Cache["shared cache<br/>repos/ index clones + materialized/"]
+    Scan["Aggregator<br/>scan pinned cache trees and src/ for SKILL.md"]
     Parse["Parse metadata<br/>apply keyword rules and policy exclusions"]
     ExactDedup["Exact duplicate removal<br/>name and description"]
     SemanticDedup["Optional LLM semantic deduplication"]
@@ -281,7 +293,7 @@ skills-bank/
 │   └── lib.rs                       # Library root
 ├── Cargo.toml                       # Cargo manifest
 ├── config.json     # User config (repos, sync targets)
-├── lib/                              # Cloned source-repository cache (generated)
+├── lib/                              # Legacy clones (no longer used; delete manually — repos live in the shared cache)
 ├── skills-aggregated/               # Output directory (generated)
 │   ├── routing.csv                 # Master routing table
 │   ├── hub-manifests.csv           # Hub manifests registry
