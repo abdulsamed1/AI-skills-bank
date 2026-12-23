@@ -35,8 +35,9 @@ The current command surface includes:
 | Command | Implemented behavior |
 |---|---|
 | No command / `run` | Fetch configured repositories when present, aggregate, then sync. |
-| `fetch` | Clone or update configured repositories. |
-| `aggregate` | Discover, classify, and generate routing artifacts from local source directories. |
+| `fetch` | Fetch configured repositories into the shared cache as blobless index clones and pin their SHAs in `.skills-bank.lock.json`. |
+| `aggregate` | Discover, classify, and generate routing artifacts from the pinned cache trees and local `src/`. |
+| `materialize [--routing <path>] [--all] <skill_id>` | Extract skill(s) named in a routing.csv into the shared cache `materialized/` tree; `--routing` works from any directory (handled before repo-root discovery). |
 | `sync` | Sync the generated output to resolved targets; `--dry-run` previews file changes. |
 | `add-repo <URL>` | Add a repository, fetch it, aggregate that repository, and sync the targeted output. |
 | `list [hub]` | List generated skills using sub-hub catalog files. |
@@ -70,7 +71,7 @@ flowchart TD
 
     Dispatch --> Fetch["Fetcher"]
     Fetch --> Git["Git CLI"]
-    Git --> Cache["lib/ repository cache"]
+    Git --> Cache["shared cache: repos/<name> blobless clones<br/>+ materialized/<repo>@<sha>/"]
 
     Cache --> Aggregate["Aggregator"]
     Local["src/ skill files"] --> Aggregate
@@ -91,7 +92,7 @@ persisted routing, validation"]
     Dispatch --> Doctor["Diagnostics / release gate"]
 ```
 
-The `fetch` step is optional when no repositories are configured. The `aggregate` command works from local `src/` and `lib/` directories; it does not itself fetch remote repositories.
+The `fetch` step is optional when no repositories are configured. The `aggregate` command enumerates the pinned trees in the shared cache plus local `src/`; it does not itself fetch remote repositories (the project-local `lib/` clones are legacy and no longer read).
 
 ## 4. Configuration and repository acquisition
 
@@ -110,19 +111,19 @@ The CLI loads `.env` from the process working directory at startup. LLM provider
 
 ### Fetcher
 
-The fetcher uses the external `git` executable through Tokio's process API. Repositories are cached under `lib/<repository-name>`.
+The fetcher uses the external `git` executable through Tokio's process API. Repositories live in the shared cache resolved by `SKILLS_BANK_CACHE_DIR`, else `$XDG_CACHE_HOME/skills-bank`, else `~/.cache/skills-bank` (`src/utils/paths.rs`), as blobless index clones under `repos/<repository-name>`; nothing repository-shaped is written into the project (no project-local `lib/`).
 
-- New repositories are cloned with depth 1, one branch, and tags disabled.
-- Existing repositories are checked with `git fetch` and compared using `HEAD` and `FETCH_HEAD`.
-- Updates use fast-forward-only pulls.
-- If an update/pull path fails, the implementation attempts to remove the cached directory and shallow-clone it again.
+- New repositories are cloned `--no-checkout --filter=blob:none --depth 1`, single-branch, tags disabled. If the server refuses/ignores the filter, the clone directory is removed and retried as a full (still `--no-checkout`, depth-1) clone, with the lock recording `partial=false`.
+- After the fetch, the resolved HEAD (preferring `FETCH_HEAD`) is retained under `refs/skills-bank/pin/<sha>` so GC cannot prune it, and written as the repository's pin in the project's `.skills-bank.lock.json` (`src/components/pinlock.rs`). Pre-fetch pin/HEAD values decide the cloned-vs-updated reporting.
+- Existing index clones are refreshed with `git fetch --depth 1`.
+- Skill bodies are *not* checked out: `aggregate` lists each pinned tree (`git ls-tree`) and reads `SKILL.md` blobs on demand via a persistent `git cat-file --batch` reader (promisor lazy-fetch supplies missing blobs); `materialize` extracts a whole skill directory (aux files included) with `git archive` + `tar` into `materialized/<repo>@<sha>/<skill-dir>` with a `.skills-bank-materialized` marker.
 - A semaphore limits concurrent repository fetch tasks to four.
 
 Individual repository failures are logged as warnings inside the fetch task; the task records the failure but does not currently propagate that repository error as a top-level fetch failure. Therefore, a run can continue with an incomplete local cache. Consumers should not interpret the final progress message alone as proof that every repository was fetched successfully.
 
 ## 5. Skill discovery and metadata parsing
 
-The aggregator scans the existing `src/` and `lib/` directories recursively for files named `SKILL.md`. It sorts discovered paths to make traversal order deterministic and uses Rayon to parse and process the discovered files in parallel.
+The aggregator's remote path (`aggregate_from_pins`) enumerates each pinned repository's tree in the shared cache index clone and reads `SKILL.md` blobs on demand (`src/components/gitcache.rs`); local `src/` skills are scanned from disk as before. Discovery order is sorted (pinned repos by name, then path-sorted results) to make traversal and deduplication deterministic.
 
 For each skill file, it:
 - Parses YAML frontmatter when possible.
@@ -187,13 +188,13 @@ Hard-coded exclusions are applied after manual overrides. Existing routing CSVs 
 
 ## 7. Generated output model
 
-The native pipeline writes the generated routing tree under `skills-aggregated/`. The directory is removed and recreated at the start of artifact generation; the output tree is therefore not published as one atomic directory transaction.
+The native pipeline writes the generated routing tree into a staging sibling of `skills-aggregated/` and publishes it by rename swap (`publish_output_dir`); a failed aggregate therefore leaves the previously published tree intact.
 
 The generated structure includes:
 
 - `AGENTS.md` — dynamic master router listing the generated hubs.
 - `<hub>/SKILL.md` — a hub router that directs consumers to sub-hub routing files.
-- `<hub>/<sub-hub>/routing.csv` — routing rows containing `skill_id`, description, and source path.
+- `<hub>/<sub-hub>/routing.csv` — 5-column routing rows (`skill_id,description,src_path,src_url,commit`): remote rows carry a cache-relative `materialized/<repo>@<sha>/...` `src_path`, the pinned `commit`, and a raw-content `src_url` for GitHub origins (empty for other hosts); local `src/` rows keep repo-relative paths with empty `src_url`/`commit`. Skill symlinks for remote rows point into the cache `materialized/` tree and dangle until `materialize` downloads the skill.
 - `skills-catalog.csv` — catalog metadata for sub-hubs where generated.
 - `skills-index.json` and `skills-manifest.json` — per-sub-hub indexes and manifests.
 - `subhub-index.json` — generated index of hubs, sub-hubs, counts, and paths.
@@ -229,21 +230,22 @@ Do not describe the whole sync or pipeline as transactional:
 - Directory sync uses a temporary copy followed by a merge; it does not atomically replace the entire destination tree.
 - Targets are processed sequentially, one at a time.
 - A failure on a later target does not roll back earlier targets.
-- Aggregation removes the previous output directory before generating the replacement tree.
+- Aggregation stages the replacement tree as a sibling directory and swaps it into place on success; failures before publish leave the previous output intact (staging leftovers are cleaned up).
 
 The implementation therefore provides useful per-operation staging and link-safety behavior, not a single all-or-nothing transaction across aggregation and all sync targets.
 
 ## 9. Diagnostics and release checks
 
-The `doctor` command runs the checks registered by `src/components/diagnostics.rs`. The diagnostics inspect configuration, cache/output presence, schemas, routing structures, and related repository conditions.
+The `doctor` command runs the checks registered by `src/components/diagnostics.rs`. The generated-artifact checks validate the native output under `skills-aggregated/`: per-sub-hub `routing.csv` headers and required fields (non-empty `skill_id`, `description`, and `src_path`; unique `skill_id` per file), the generated `AGENTS.md`, hub routers and their sub-hub links in both directions (links to nonexistent hubs/sub-hubs fail), generated hub/sub-hub directories against the canonical registry in `rules.rs` (plus the generator's `general` fallback sub-hub for regrouped small sub-hubs), source-path resolution, and agreement between `subhub-index.json` and the routing files. The `doctor` command exits non-zero when any check fails (health score below 100%). They do not depend on the optional legacy `hub-manifests.csv` output.
 
 The `release-gate` command:
-1. Runs diagnostics and requires a health score of 100.
-2. Requires `docs/cli-parity-checklist.md`.
-3. Fails if the checklist contains unchecked `- [ ]` items.
-4. Runs `cargo test`.
+1. Runs diagnostics and requires every registered check to pass (health score 100%).
+2. Requires `docs/cli-parity-checklist.md` to contain at least one actual Markdown task-list item and no unchecked task items.
+3. Ignores task-like examples inside fenced code blocks, HTML comments, and indented code blocks, and rejects unclosed fences or comments. Counts unordered (`-`, `*`, `+`), ordered (`1.`, `2)`), blockquote-prefixed (`> - [ ]`), and tab-separated (`-\t[ ]`) task items.
+4. Runs `cargo test` from the CLI package directory.
+5. Reports only that these local checks passed; it does not claim production rollout readiness.
 
-This is a local command-level gate. Its presence does not by itself establish that a release workflow or deployment pipeline has run successfully.
+This remains a local command-level gate. It does not by itself establish cross-platform release coverage, package integrity, installation behavior, or deployment readiness.
 
 ## 10. Module map
 
@@ -251,7 +253,7 @@ This is a local command-level gate. Its presence does not by itself establish th
 |---|---|---|
 | Process entry and orchestration | `src/main.rs` | Environment loading, command dispatch, configuration, full pipeline, target resolution. |
 | Repository manifest | `src/components/manifest.rs` | Deserialize, deduplicate, and validate repository definitions. |
-| Repository fetching | `src/components/fetcher.rs` | Shallow Git clone/update into `lib/`. |
+| Repository fetching | `src/components/fetcher.rs`, `src/components/gitcache.rs`, `src/components/pinlock.rs` | Blobless index clones in the shared cache (`repos/<name>`), pinned SHAs in `.skills-bank.lock.json`, on-demand blob reads and `materialized/` extraction. |
 | Skill parsing and initial rules | `src/components/aggregator/` | Discover `SKILL.md`, parse metadata, apply deterministic rules, exact dedup. |
 | Pipeline orchestration | `src/components/native_pipeline.rs` | LLM integration, overrides, exclusions, persisted routing, artifact generation, sync. |
 | LLM subsystem | `src/components/llm/` | Provider contract, configuration, cache, relevance panels, semantic dedup, cost accounting. |

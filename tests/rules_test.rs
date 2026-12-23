@@ -48,6 +48,10 @@ fn test_html_injection_routes_to_testing_security() {
         required: None,
         action: None,
         content_body: None,
+        repo_name: None,
+        commit: None,
+        rel_path: None,
+        src_url: None,
     };
 
     let kept = apply_rules(&mut meta);
@@ -70,6 +74,10 @@ fn test_omero_not_forced_to_marketing_content() {
         required: None,
         action: None,
         content_body: None,
+        repo_name: None,
+        commit: None,
+        rel_path: None,
+        src_url: None,
     };
 
     let kept = apply_rules(&mut meta);
@@ -91,6 +99,10 @@ fn test_product_strategy_skill_stays_in_business() {
         required: None,
         action: None,
         content_body: None,
+        repo_name: None,
+        commit: None,
+        rel_path: None,
+        src_url: None,
     };
 
     let kept = apply_rules(&mut meta);
@@ -113,6 +125,10 @@ fn test_agent_tool_builder_does_not_route_to_frontend() {
         required: None,
         action: None,
         content_body: None,
+        repo_name: None,
+        commit: None,
+        rel_path: None,
+        src_url: None,
     };
 
     let kept = apply_rules(&mut meta);
@@ -135,6 +151,10 @@ fn test_identity_governance_does_not_route_to_frontend() {
         required: None,
         action: None,
         content_body: None,
+        repo_name: None,
+        commit: None,
+        rel_path: None,
+        src_url: None,
     };
 
     let kept = apply_rules(&mut meta);
@@ -157,6 +177,10 @@ fn test_software_architecture_does_not_route_to_frontend() {
         required: None,
         action: None,
         content_body: None,
+        repo_name: None,
+        commit: None,
+        rel_path: None,
+        src_url: None,
     };
 
     let kept = apply_rules(&mut meta);
@@ -175,6 +199,7 @@ fn test_cybersecurity_repo_routes_to_security_not_ai() {
         hub: String::new(), sub_hub: String::new(),
         triggers: None, match_score: None, phase: None,
         required: None, action: None, content_body: None,
+        repo_name: None, commit: None, rel_path: None, src_url: None,
     };
     apply_rules(&mut meta);
     assert_eq!(meta.hub, "code-quality");
@@ -190,6 +215,7 @@ fn test_detecting_skill_routes_to_security() {
         hub: String::new(), sub_hub: String::new(),
         triggers: None, match_score: None, phase: None,
         required: None, action: None, content_body: None,
+        repo_name: None, commit: None, rel_path: None, src_url: None,
     };
     apply_rules(&mut meta);
     assert_eq!(meta.hub, "code-quality");
@@ -205,6 +231,7 @@ fn test_azure_keyvault_routes_to_security_not_version_control() {
         hub: String::new(), sub_hub: String::new(),
         triggers: None, match_score: None, phase: None,
         required: None, action: None, content_body: None,
+        repo_name: None, commit: None, rel_path: None, src_url: None,
     };
     apply_rules(&mut meta);
     assert_eq!(meta.hub, "code-quality");
@@ -220,6 +247,7 @@ fn test_azure_cosmos_routes_to_databases() {
         hub: String::new(), sub_hub: String::new(),
         triggers: None, match_score: None, phase: None,
         required: None, action: None, content_body: None,
+        repo_name: None, commit: None, rel_path: None, src_url: None,
     };
     apply_rules(&mut meta);
     assert_eq!(meta.hub, "server-side");
@@ -235,6 +263,7 @@ fn test_azure_ai_routes_to_agents() {
         hub: String::new(), sub_hub: String::new(),
         triggers: None, match_score: None, phase: None,
         required: None, action: None, content_body: None,
+        repo_name: None, commit: None, rel_path: None, src_url: None,
     };
     apply_rules(&mut meta);
     assert_eq!(meta.hub, "server-side");
@@ -250,6 +279,7 @@ fn test_azure_generic_sdk_routes_to_serverless_edge() {
         hub: String::new(), sub_hub: String::new(),
         triggers: None, match_score: None, phase: None,
         required: None, action: None, content_body: None,
+        repo_name: None, commit: None, rel_path: None, src_url: None,
     };
     apply_rules(&mut meta);
     assert_eq!(meta.hub, "server-side");
@@ -265,6 +295,7 @@ fn test_curated_openai_skill_does_not_route_to_ai_agents() {
         hub: String::new(), sub_hub: String::new(),
         triggers: None, match_score: None, phase: None,
         required: None, action: None, content_body: None,
+        repo_name: None, commit: None, rel_path: None, src_url: None,
     };
     apply_rules(&mut meta);
     // Since aspnet-core is in openai curated repo but is C#, it should fall back to business/business-strategy, NOT server-side/agents
@@ -281,6 +312,7 @@ fn test_ads_amazon_routes_to_marketing() {
         hub: String::new(), sub_hub: String::new(),
         triggers: None, match_score: None, phase: None,
         required: None, action: None, content_body: None,
+        repo_name: None, commit: None, rel_path: None, src_url: None,
     };
     apply_rules(&mut meta);
     assert_eq!(meta.hub, "business");
@@ -296,6 +328,7 @@ fn test_creating_skills_routes_to_prompting_factory() {
         hub: String::new(), sub_hub: String::new(),
         triggers: None, match_score: None, phase: None,
         required: None, action: None, content_body: None,
+        repo_name: None, commit: None, rel_path: None, src_url: None,
     };
     apply_rules(&mut meta);
     assert_eq!(meta.hub, "server-side");

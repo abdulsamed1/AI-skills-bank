@@ -3,6 +3,24 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
+/// Reject repo names that could escape the cache directory when joined as
+/// a path component (`cache/repos/<name>`): `.`/`..` or any name containing
+/// a path separator. Repo names are single path segments by contract.
+pub fn validate_repo_name(name: &str) -> Result<(), SkillManageError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err(SkillManageError::ManifestValidationError(format!(
+            "invalid repository name '{name}': must be a single path segment (no '/', '\\', '.' or '..')"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Repository {
@@ -65,6 +83,7 @@ impl RepoManifest {
                     "Repository name cannot be empty".to_string(),
                 ));
             }
+            validate_repo_name(&repo.name)?;
             if repo.url.trim().is_empty() {
                 return Err(SkillManageError::ManifestValidationError(format!(
                     "Repository '{}' has an empty URL",
