@@ -1,3 +1,4 @@
+use crate::components::manifest::validate_repo_name;
 use crate::error::SkillManageError;
 use crate::utils::atomicity::write_file_atomic;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,24 @@ impl PinLock {
                 e
             ))
         })?;
+        // Ingestion boundary: a tampered/crafted lock must not be able to
+        // smuggle a traversal repo name (`..`, `a/b`) into cache paths that
+        // later feed destructive cleanup.
+        for (key, repo) in &lock.repos {
+            validate_repo_name(key).map_err(|_| {
+                SkillManageError::ConfigError(format!(
+                    "Invalid repository name '{key}' in pin lock at {}",
+                    path.display()
+                ))
+            })?;
+            validate_repo_name(&repo.name).map_err(|_| {
+                SkillManageError::ConfigError(format!(
+                    "Invalid repository name '{}' in pin lock at {}",
+                    repo.name,
+                    path.display()
+                ))
+            })?;
+        }
         Ok(lock)
     }
 
@@ -62,8 +81,15 @@ impl PinLock {
         self.repos.get(repo)
     }
 
-    pub fn upsert(&mut self, repo: PinnedRepo) {
+    pub fn upsert(&mut self, repo: PinnedRepo) -> Result<(), SkillManageError> {
+        validate_repo_name(&repo.name).map_err(|_| {
+            SkillManageError::ConfigError(format!(
+                "invalid repository name '{}': must be a single path segment (no '/', '\\', '.' or '..')",
+                repo.name
+            ))
+        })?;
         let name = repo.name.clone();
         self.repos.insert(name, repo);
+        Ok(())
     }
 }

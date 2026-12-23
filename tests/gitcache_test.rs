@@ -194,6 +194,67 @@ async fn ensure_pin_objects_fetches_missing_tip_sha() {
             "skills/two/SKILL.md".to_string()
         ]
     );
+    // Restored pins are GC-retained like fetch-time pins (spec Q1).
+    let ref_sha = run_git(
+        &["rev-parse", &format!("refs/skills-bank/pin/{}", sha2)],
+        &clone_dir,
+    );
+    assert_eq!(ref_sha, sha2, "ensure_pin_objects must create the pin ref");
+
+    // Verify-fast path (objects already present): after dropping the ref,
+    // a second call must retain it again without fetching anything.
+    run_git(
+        &["update-ref", "-d", &format!("refs/skills-bank/pin/{}", sha2)],
+        &clone_dir,
+    );
+    gitcache::ensure_pin_objects(&cache, "demo", &url, &sha2)
+        .await
+        .unwrap();
+    let ref_sha = run_git(
+        &["rev-parse", &format!("refs/skills-bank/pin/{}", sha2)],
+        &clone_dir,
+    );
+    assert_eq!(ref_sha, sha2, "verify path must retain the pin ref too");
+}
+
+#[tokio::test]
+async fn list_skill_files_enumerates_and_parses_non_ascii_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let origin = root.path().join("origin-cafe");
+    std::fs::create_dir_all(&origin).unwrap();
+    run_git(&["init", "-b", "main"], &origin);
+    run_git(&["config", "user.name", "Test User"], &origin);
+    run_git(&["config", "user.email", "test@example.com"], &origin);
+    run_git(&["config", "uploadpack.allowFilter", "true"], &origin);
+    write_file(
+        &origin.join("skills/café/SKILL.md"),
+        "---\nname: cafe\ndescription: Café skill\n---\n# Café\n",
+    );
+    run_git(&["add", "."], &origin);
+    run_git(&["commit", "-m", "initial"], &origin);
+    let url = format!("file://{}", origin.display());
+
+    let cache = root.path().join("cache");
+    let repo = Repository {
+        name: "cafe-repo".to_string(),
+        url,
+        branch: None,
+    };
+    gitcache::ensure_index_clone(&cache, &repo).await.unwrap();
+    let sha = gitcache::resolve_pin(&cache, "cafe-repo").await.unwrap();
+    let clone_dir = index_clone_dir(&cache, "cafe-repo");
+
+    let files = gitcache::list_skill_files(&clone_dir, &sha).unwrap();
+    assert_eq!(files, vec!["skills/café/SKILL.md".to_string()]);
+
+    let mut reader = gitcache::BlobReader::spawn(&clone_dir).unwrap();
+    let content = reader.read_skill(&sha, "skills/café/SKILL.md").unwrap();
+    let meta = skills_bank::components::aggregator::Aggregator::parse_skill_content(
+        &content,
+        Path::new("lib/cafe-repo/skills/café/SKILL.md"),
+    )
+    .unwrap();
+    assert_eq!(meta.name, "cafe");
 }
 
 #[tokio::test]

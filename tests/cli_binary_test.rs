@@ -32,6 +32,51 @@ fn test_unknown_command_fails() {
 }
 
 #[test]
+fn test_materialize_rejects_empty_routing_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let mut cmd = Command::cargo_bin("skills-bank").expect("binary exists");
+    cmd.current_dir(dir.path());
+    cmd.env("SKILLS_BANK_CACHE_DIR", &cache);
+    cmd.args(["materialize", "--routing=", "demo"]);
+    let output = cmd.output().expect("materialize runs");
+    assert!(!output.status.success(), "empty --routing= must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Usage: skills-bank materialize"), "loud usage error expected: {stderr}");
+    assert!(!cache.exists(), "parser rejection must not write to the cache");
+}
+
+#[test]
+fn test_materialize_rejects_flag_like_routing_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let mut cmd = Command::cargo_bin("skills-bank").expect("binary exists");
+    cmd.current_dir(dir.path());
+    cmd.env("SKILLS_BANK_CACHE_DIR", &cache);
+    cmd.args(["materialize", "--routing", "--all", "demo"]);
+    let output = cmd.output().expect("materialize runs");
+    assert!(!output.status.success(), "flag-like --routing value must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Usage: skills-bank materialize"), "loud usage error expected: {stderr}");
+    assert!(!cache.exists(), "parser rejection must not write to the cache");
+}
+
+#[test]
+fn test_materialize_rejects_all_with_skill_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let mut cmd = Command::cargo_bin("skills-bank").expect("binary exists");
+    cmd.current_dir(dir.path());
+    cmd.env("SKILLS_BANK_CACHE_DIR", &cache);
+    cmd.args(["materialize", "--all", "demo"]);
+    let output = cmd.output().expect("materialize runs");
+    assert!(!output.status.success(), "--all with skill ids must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Usage: skills-bank materialize"), "loud usage error expected: {stderr}");
+    assert!(!cache.exists(), "parser rejection must not write to the cache");
+}
+
+#[test]
 fn test_doctor_exit_status_matches_health_score() {
     let mut cmd = Command::cargo_bin("skills-bank").expect("binary exists");
     cmd.current_dir(repo_root());

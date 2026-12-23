@@ -114,6 +114,7 @@ pub async fn aggregate_to_output(
     repo_root: &Path,
     output_dir: &Path,
     selected_repos: Option<&HashSet<String>>,
+    configured_repos: &HashSet<String>,
     write_global_csv: bool,
     show_progress: bool,
 ) -> Result<Vec<SkillMetadata>, SkillManageError> {
@@ -126,25 +127,31 @@ pub async fn aggregate_to_output(
     let aggregator = Aggregator::new(Arc::clone(&progress));
 
     let cache_dir = skills_bank_cache_dir();
-    let pins = match PinLock::load(repo_root) {
+    let mut pins = match PinLock::load(repo_root) {
         Ok(pins) => pins,
         Err(e) => {
-            // Missing lock: fall back to local `src/`-only aggregation when
-            // `src/` contains at least one SKILL.md, else surface the error.
+            // Missing lock: fall back to local `src/`-only aggregation
+            // ONLY when no remote repos are configured. With configured
+            // repos, silently degrading to `src/`-only output would hide
+            // that `fetch` was never run — surface the "run fetch" error.
             let pin_lock_path = repo_root.join(PIN_LOCK_FILE_NAME);
-            let src_dir = repo_root.join("src");
-            let has_local_skill = src_dir.is_dir()
-                && WalkDir::new(&src_dir)
-                    .into_iter()
-                    .filter_map(|entry| entry.ok())
-                    .any(|entry| entry.file_name() == "SKILL.md");
-            if !pin_lock_path.exists() && has_local_skill {
+            if !pin_lock_path.exists() && configured_repos.is_empty() {
                 PinLock::default()
             } else {
                 return Err(e);
             }
         }
     };
+    // Enumeration scope is config ∩ pins: a repo removed from config must
+    // not keep aggregating from a stale pin forever.
+    {
+        let configured_lower: HashSet<String> = configured_repos
+            .iter()
+            .map(|name| name.to_lowercase())
+            .collect();
+        pins.repos
+            .retain(|name, _| configured_lower.contains(&name.to_lowercase()));
+    }
     let result = aggregator.aggregate_from_pins(&cache_dir, &pins).await?;
     let mut skills = match result {
         CommandResult::Aggregate { skills } => skills,
@@ -2191,8 +2198,25 @@ description: |
         .filter_map(|s| skill_repo_name(&s.path))
         .collect::<BTreeSet<_>>();
 
+    // Remote pins by repo name, taken from the skills themselves: cache
+    // clones are fetch-only (`HEAD` never moves) and `--no-checkout`
+    // porcelain would list every file as deleted, so the snapshot must
+    // report the pin and omit `porcelain` for cache-sourced repos.
+    let remote_pins: std::collections::BTreeMap<String, String> = skills
+        .iter()
+        .filter_map(|s| remote_identity(s))
+        .map(|(repo, sha, _rel_dir)| (repo, sha))
+        .collect();
+
     let mut repo_objs = Vec::new();
     for name in repo_names.into_iter() {
+        if let Some(sha) = remote_pins.get(&name) {
+            repo_objs.push(json!({
+                "name": name,
+                "git": {"head": sha, "sha": sha}
+            }));
+            continue;
+        }
         let repo_dir = resolve_repo_dir(repo_root, &name);
         if let Some(git) = compute_git_info(&repo_dir) {
             repo_objs.push(json!({"name": name, "git": git}));
@@ -2303,7 +2327,7 @@ fn resolve_repo_dir(repo_root: &Path, repo_name: &str) -> PathBuf {
     // Remote repos live in the shared cache; the lock snapshot only reads
     // git info from there, so fall back to the old local paths when absent.
     let cache_clone = gitcache::index_clone_dir(&skills_bank_cache_dir(), repo_name);
-    if cache_clone.exists() {
+    if cache_clone.join(".git").exists() {
         return cache_clone;
     }
 

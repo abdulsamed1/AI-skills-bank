@@ -82,6 +82,32 @@ fn test_validate_duplicates() {
 }
 
 #[test]
+fn test_validate_rejects_traversal_repo_names() {
+    for bad in ["..", ".", "../x", "a/b", "a\\b", "..\\x"] {
+        let manifest = RepoManifest {
+            repositories: vec![Repository {
+                name: bad.to_string(),
+                url: "https://github.com/user/repo".to_string(),
+                branch: None,
+            }],
+        };
+        assert!(
+            manifest.validate().is_err(),
+            "repo name {bad:?} must be rejected"
+        );
+    }
+
+    // A `../x` name in an actual config file is rejected on load.
+    let mut file = NamedTempFile::new().unwrap();
+    writeln!(
+        file,
+        r#"{{"repositories": [{{"name": "../x", "url": "https://github.com/test"}} ]}}"#
+    )
+    .unwrap();
+    assert!(RepoManifest::load(file.path()).is_err());
+}
+
+#[test]
 fn test_load_from_file() -> Result<(), Box<dyn std::error::Error>> {
     let mut file = NamedTempFile::new()?;
     writeln!(

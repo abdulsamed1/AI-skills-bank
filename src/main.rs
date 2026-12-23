@@ -238,7 +238,8 @@ async fn run() -> Result<()> {
         "fetch" => {
             let config = ensure_config(&repo_root, &config_path)?;
             if let Some(manifest) = prepare_manifest(&repo_root, &config.repositories)? {
-                run_fetch(&repo_root, manifest).await?;
+                // Full-config fetch: prune pins for removed repos.
+                run_fetch(&repo_root, manifest, true).await?;
             } else {
                 bail!("No repositories configured. Run setup or provideconfig.json.");
             }
@@ -246,8 +247,11 @@ async fn run() -> Result<()> {
         "aggregate" => {
             let loaded = load_config(&config_path)?;
             apply_exclusion_env(loaded.as_ref());
+            let configured = configured_repo_names(&repo_root, loaded.as_ref());
             let output_dir = repo_root.join("skills-aggregated");
-            if let Err(native_err) = run_aggregate_native(&repo_root, &output_dir, None, false).await {
+            if let Err(native_err) =
+                run_aggregate_native(&repo_root, &output_dir, None, &configured, false).await
+            {
                 eprintln!("[ERROR] Native aggregation failed (no archive fallback): {}", native_err);
                 return Err(native_err);
             }
@@ -409,8 +413,17 @@ fn run_materialize_command(args: &[String]) -> Result<()> {
             let value = args
                 .get(i)
                 .ok_or_else(|| anyhow::anyhow!("--routing requires a path\n{MATERIALIZE_USAGE}"))?;
+            if value.starts_with('-') {
+                bail!("--routing requires a path (got flag-like value '{value}')\n{MATERIALIZE_USAGE}");
+            }
             routing = Some(PathBuf::from(value));
         } else if let Some(value) = arg.strip_prefix("--routing=") {
+            if value.is_empty() {
+                bail!("--routing requires a non-empty path\n{MATERIALIZE_USAGE}");
+            }
+            if value.starts_with('-') {
+                bail!("--routing requires a path (got flag-like value '{value}')\n{MATERIALIZE_USAGE}");
+            }
             routing = Some(PathBuf::from(value));
         } else if arg == "--all" {
             all = true;
@@ -432,6 +445,10 @@ fn run_materialize_command(args: &[String]) -> Result<()> {
             .map(PathBuf::from)
     });
     let cache_dir = skills_bank_cache_dir();
+
+    if all && !skill_ids.is_empty() {
+        bail!("--all cannot be combined with skill ids\n{MATERIALIZE_USAGE}");
+    }
 
     if !all && skill_ids.is_empty() {
         bail!("{MATERIALIZE_USAGE}");
@@ -491,14 +508,16 @@ async fn run_full_pipeline(config: &SetupConfig) -> Result<()> {
 
     if let Some(manifest) = prepare_manifest(&repo_root, &config.repositories)? {
         println!("[1/3] Clone/update repositories (shallow)...");
-        run_fetch(&repo_root, manifest).await?;
+        // Full-config fetch: prune pins for removed repos.
+        run_fetch(&repo_root, manifest, true).await?;
     } else {
         println!("[1/3] No repository inputs configured; skipping clone/update.");
     }
 
     println!("[2/3] Aggregate skills...");
     let full_output = repo_root.join("skills-aggregated");
-            if let Err(native_err) = run_aggregate_native(&repo_root, &full_output, None, false).await {
+    let configured = configured_repo_names(&repo_root, Some(config));
+            if let Err(native_err) = run_aggregate_native(&repo_root, &full_output, None, &configured, false).await {
                 eprintln!("[ERROR] Native aggregation failed (no archive fallback): {}", native_err);
                 return Err(native_err);
             }
@@ -523,20 +542,23 @@ async fn run_add_repo_pipeline(
     add_repo(config, repo_url)?;
     save_config(config_path, config)?;
 
-    // Clone only the newly added repository.
+    // Clone only the newly added repository. Single-repo manifest: must
+    // NOT prune pins for the other configured repos.
     let single_manifest = build_manifest_from_urls(&[repo_url.to_string()]);
     println!("[1/3] Cloning new repository (shallow)...");
-    run_fetch(repo_root, single_manifest).await?;
+    run_fetch(repo_root, single_manifest, false).await?;
 
     let repo_name = repo_name_from_url(repo_url);
     let temp_output = repo_root.join("skills-aggregated-temp").join(&repo_name);
 
     println!("[2/3] Aggregating new repository only: {}...", repo_name);
     let selected = HashSet::from([repo_name.clone()]);
+    let configured = configured_repo_names(repo_root, Some(config));
     if let Err(native_err) = run_aggregate_native(
         &repo_root,
         &temp_output,
         Some(&selected),
+        &configured,
         false,
     )
     .await
@@ -556,16 +578,37 @@ async fn run_add_repo_pipeline(
     Ok(())
 }
 
+/// Configured repo names for `aggregate_to_output`: from the loaded
+/// setup config when it lists repositories, else from the `config.json`
+/// manifest on disk. Empty when neither lists any (local `src/`-only).
+fn configured_repo_names(repo_root: &Path, config: Option<&SetupConfig>) -> HashSet<String> {
+    if let Some(cfg) = config {
+        if !cfg.repositories.is_empty() {
+            return cfg.repositories.iter().map(|r| r.name.clone()).collect();
+        }
+    }
+    match RepoManifest::load(&repo_root.join(CONFIG_FILE_NAME)) {
+        Ok(manifest) => manifest
+            .repositories
+            .iter()
+            .map(|r| r.name.clone())
+            .collect(),
+        Err(_) => HashSet::new(),
+    }
+}
+
 async fn run_aggregate_native(
     repo_root: &Path,
     output_dir: &Path,
     selected_repos: Option<&HashSet<String>>,
+    configured_repos: &HashSet<String>,
     write_global_csv: bool,
 ) -> Result<()> {
     let skills = aggregate_to_output(
         repo_root,
         output_dir,
         selected_repos,
+        configured_repos,
         write_global_csv,
         false,
     )
@@ -861,7 +904,11 @@ fn pad_string(s: &str, width: usize) -> String {
     }
 }
 
-async fn run_fetch(repo_root: &Path, manifest: RepoManifest) -> Result<()> {
+async fn run_fetch(
+    repo_root: &Path,
+    manifest: RepoManifest,
+    prune_stale_pins: bool,
+) -> Result<()> {
     let _guard = pushd(repo_root)?;
 
     let theme = Arc::new(Theme::new());
@@ -872,6 +919,9 @@ async fn run_fetch(repo_root: &Path, manifest: RepoManifest) -> Result<()> {
         Some(repo_root.join(PIN_LOCK_FILE_NAME)),
     );
     fetcher.manifest = Some(manifest);
+    // True only for full-config fetches; the `add-repo` single-repo
+    // manifest path passes false so other repos' pins survive.
+    fetcher.prune_stale_pins = prune_stale_pins;
     let result = fetcher
         .fetch(false)
         .await

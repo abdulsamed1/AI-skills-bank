@@ -406,8 +406,16 @@ impl Aggregator {
                             meta.repo_name = Some(pinned.name.clone());
                             meta.commit = Some(pinned.sha.clone());
                             meta.rel_path = Some(rel.clone());
-                            meta.src_url =
-                                gitcache::github_raw_url(&pinned.url, &pinned.sha, rel);
+                            // `src_url` only for anonymously fetchable
+                            // partial-clone pins: full-clone fallback
+                            // (partial=false) and private remotes may 404
+                            // for the agent, so materialize stays the
+                            // authoritative resolver there.
+                            meta.src_url = if pinned.partial {
+                                gitcache::github_raw_url(&pinned.url, &pinned.sha, rel)
+                            } else {
+                                None
+                            };
                             if rules::apply_rules(&mut meta) {
                                 results.push(meta);
                             }

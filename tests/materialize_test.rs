@@ -193,6 +193,47 @@ fn materialize_from_routing_not_found_and_missing_clone_errors() {
     );
 }
 
+#[test]
+fn materialize_rejects_traversal_repo_in_routing_without_deleting_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    std::fs::create_dir_all(cache.join("repos")).unwrap();
+    std::fs::write(cache.join("keep.txt"), "keep-me").unwrap();
+    let sha = "a".repeat(40);
+    let routing = root.path().join("routing.csv");
+    write_file(
+        &routing,
+        &format!(
+            "skill_id,description,src_path,src_url,commit\ndemo,Demo skill,materialized/..@{}/skills/demo/SKILL.md,,{}\n",
+            sha, sha
+        ),
+    );
+
+    let err = materialize_from_routing(&routing, "demo", &cache).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid repository name"),
+        "traversal repo must be rejected by name validation: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(cache.join("keep.txt")).unwrap(),
+        "keep-me",
+        "cache dir must not be deleted by a traversal routing row"
+    );
+    assert!(cache.is_dir());
+}
+
+#[test]
+fn materialize_skill_rejects_traversal_rel_dir() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let sha = "a".repeat(40);
+    let err = materialize_skill(&cache, "demo-repo", &sha, "../evil").unwrap_err();
+    assert!(
+        err.to_string().contains("'..'"),
+        "traversal skill dir must be rejected: {err}"
+    );
+}
+
 /// Regression: the sync API called directly from an async (runtime) context
 /// must return Ok/Err, never panic with "Cannot start a runtime from
 /// within a runtime".

@@ -1,4 +1,4 @@
-use crate::components::manifest::Repository;
+use crate::components::manifest::{validate_repo_name, Repository};
 use crate::error::SkillManageError;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,17 +10,33 @@ pub fn index_clone_dir(cache_dir: &Path, repo_name: &str) -> PathBuf {
     cache_dir.join("repos").join(repo_name)
 }
 
-fn normalize_rel_dir(skill_rel_dir: &str) -> String {
-    let mut rel = skill_rel_dir.trim().replace('\\', "/");
-    while let Some(stripped) = rel.strip_prefix("./") {
-        rel = stripped.to_string();
+/// Normalize a skill-relative directory for use under a cache base.
+///
+/// `..` and `.` components are dropped so the result can never escape the
+/// base it is joined onto. Callers at ingestion boundaries that must
+/// *reject* traversal loudly use [`normalize_rel_dir_checked`] instead;
+/// this infallible form is for path-construction helpers whose inputs are
+/// already trusted (git tree paths) or already validated.
+pub(crate) fn normalize_rel_dir(skill_rel_dir: &str) -> String {
+    let rel = skill_rel_dir.trim().replace('\\', "/");
+    let parts: Vec<&str> = rel
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+        .collect();
+    parts.join("/")
+}
+
+/// Checked form of [`normalize_rel_dir`]: rejects any `..` component.
+pub(crate) fn normalize_rel_dir_checked(
+    skill_rel_dir: &str,
+) -> Result<String, SkillManageError> {
+    let rel = skill_rel_dir.trim().replace('\\', "/");
+    if rel.split('/').any(|part| part == "..") {
+        return Err(SkillManageError::ConfigError(format!(
+            "invalid skill directory '{skill_rel_dir}': must not contain a '..' component"
+        )));
     }
-    let rel = rel.trim_matches('/').trim_end_matches('/');
-    if rel == "." {
-        String::new()
-    } else {
-        rel.to_string()
-    }
+    Ok(normalize_rel_dir(skill_rel_dir))
 }
 
 /// Directory a skill is materialized into:
@@ -117,6 +133,9 @@ pub async fn ensure_index_clone(
     cache_dir: &Path,
     repo: &Repository,
 ) -> Result<bool, SkillManageError> {
+    // Ingestion guard: a traversal name would make the cleanup below
+    // (`remove_path` on the clone dir) delete the cache dir itself.
+    validate_repo_name(&repo.name)?;
     let repos_dir = cache_dir.join("repos");
     std::fs::create_dir_all(&repos_dir)?;
     let clone_dir = index_clone_dir(cache_dir, &repo.name);
@@ -239,6 +258,7 @@ pub async fn ensure_index_clone(
 /// Prefers `FETCH_HEAD` (set by the preceding `git fetch`) and falls back
 /// to `HEAD` for a freshly created clone, which has no `FETCH_HEAD`.
 pub async fn resolve_pin(cache_dir: &Path, repo_name: &str) -> Result<String, SkillManageError> {
+    validate_repo_name(repo_name)?;
     let clone_dir = index_clone_dir(cache_dir, repo_name);
     let sha = match git_stdout(&["rev-parse", "FETCH_HEAD"], &clone_dir).await {
         Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
@@ -247,6 +267,15 @@ pub async fn resolve_pin(cache_dir: &Path, repo_name: &str) -> Result<String, Sk
     let ref_name = format!("refs/skills-bank/pin/{}", sha);
     git_stdout(&["update-ref", &ref_name, &sha], &clone_dir).await?;
     Ok(sha)
+}
+
+/// Retain a verified/restored pin under `refs/skills-bank/pin/<sha>` so
+/// `git gc` cannot prune it (spec Q1) — same retention as fetch-time pins
+/// created by [`resolve_pin`].
+async fn retain_pin_ref(clone_dir: &Path, sha: &str) -> Result<(), SkillManageError> {
+    let ref_name = format!("refs/skills-bank/pin/{}", sha);
+    git_stdout(&["update-ref", &ref_name, sha], clone_dir).await?;
+    Ok(())
 }
 
 async fn verify_commit(clone_dir: &Path, verify_arg: &str) -> bool {
@@ -263,6 +292,7 @@ pub async fn ensure_pin_objects(
     url: &str,
     sha: &str,
 ) -> Result<(), SkillManageError> {
+    validate_repo_name(repo_name)?;
     let clone_dir = index_clone_dir(cache_dir, repo_name);
     if !clone_dir.join(".git").exists() {
         return Err(SkillManageError::GitError(format!(
@@ -275,6 +305,7 @@ pub async fn ensure_pin_objects(
     let verify_arg = format!("{}^{{commit}}", sha);
 
     if verify_commit(&clone_dir, &verify_arg).await {
+        retain_pin_ref(&clone_dir, sha).await?;
         return Ok(());
     }
 
@@ -297,6 +328,7 @@ pub async fn ensure_pin_objects(
             Ok(output) => {
                 last_stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 if output.status.success() && verify_commit(&clone_dir, &verify_arg).await {
+                    retain_pin_ref(&clone_dir, sha).await?;
                     return Ok(());
                 }
             }
@@ -317,7 +349,7 @@ pub fn list_skill_files(clone_dir: &Path, sha: &str) -> Result<Vec<String>, Skil
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(clone_dir)
-        .args(["ls-tree", "-r", "--name-only", sha])
+        .args(["ls-tree", "-r", "-z", "--name-only", sha])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .output()?;
@@ -326,10 +358,14 @@ pub fn list_skill_files(clone_dir: &Path, sha: &str) -> Result<Vec<String>, Skil
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
         ));
     }
-    let mut files: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
+    // `-z` output is NUL-separated with raw (unquoted) paths: non-ASCII or
+    // quoted-looking names survive verbatim. Never trim segments — a path
+    // may legitimately start/end with whitespace-adjacent characters.
+    let mut files: Vec<String> = output
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| String::from_utf8_lossy(segment).to_string())
         .filter(|l| l == "SKILL.md" || l.ends_with("/SKILL.md"))
         .collect();
     files.sort();

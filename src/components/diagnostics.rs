@@ -460,6 +460,49 @@ fn repository_cache_status(project_root: &Path, cache_dir: &Path) -> DiagnosticS
                 };
             }
         };
+        // Cross-check config ⊆ lock: an empty/partial lock while config
+        // lists repositories (e.g. an all-failed first fetch) must FAIL
+        // listing the unpinned names, not pass as "no remote repos".
+        // When config.json cannot be loaded there is no configured set to
+        // cross-check against (the manifest check reports that separately),
+        // so fall back to the lock-only verification below.
+        let configured_names: Vec<String> =
+            match RepoManifest::load(&project_root.join("config.json")) {
+                Ok(manifest) => manifest
+                    .repositories
+                    .iter()
+                    .map(|repo| repo.name.clone())
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+        let missing_from_lock: Vec<String> = configured_names
+            .iter()
+            .filter(|name| !lock.repos.contains_key(name.as_str()))
+            .cloned()
+            .collect();
+        if !missing_from_lock.is_empty() {
+            return DiagnosticStatus::Fail {
+                issues: vec![DiagnosticIssue {
+                    description: format!(
+                        "{} configured repositories are missing from the pin lock: {}",
+                        missing_from_lock.len(),
+                        missing_from_lock.join(", ")
+                    ),
+                    location: Some(lock_path.display().to_string()),
+                    current: Some(format!(
+                        "Missing from pin lock: {}",
+                        missing_from_lock.join(", ")
+                    )),
+                    should_be: Some(
+                        "Every configured repository has a pin in the pin lock"
+                            .to_string(),
+                    ),
+                    why: "Aggregate enumerates only configured repositories that are pinned; an unpinned configured repo is silently skipped otherwise"
+                        .to_string(),
+                }],
+                fix: FETCH_FIX.to_string(),
+            };
+        }
         if lock.repos.is_empty() {
             return DiagnosticStatus::Pass {
                 note: Some("no remote repos configured".to_string()),
@@ -1543,6 +1586,58 @@ mod tests {
                 assert_eq!(note.as_deref(), Some("no remote repos configured"));
             }
             other => panic!("expected PASS, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repository_cache_fails_when_configured_repos_missing_from_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let cache = temp.path().join("cache");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(
+            project.join("config.json"),
+            r#"{"repositories":[{"name":"demo-repo","url":"https://example.com/demo-repo.git","branch":null},{"name":"other-repo","url":"https://example.com/other.git","branch":null}]}"#,
+        )
+        .unwrap();
+
+        // Empty lock + configured repos => FAIL (not "no remote repos configured").
+        PinLock::default().save(&project).unwrap();
+        match repository_cache_status(&project, &cache) {
+            DiagnosticStatus::Fail { issues, fix } => {
+                let text = issues
+                    .iter()
+                    .map(|issue| format!("{} {}", issue.description, issue.current.as_deref().unwrap_or_default()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(text.contains("demo-repo"), "missing repo not listed: {text}");
+                assert!(text.contains("other-repo"), "missing repo not listed: {text}");
+                assert!(
+                    fix.contains("Run 'skills-bank fetch'"),
+                    "unexpected fix hint: {fix}"
+                );
+            }
+            other => panic!("expected FAIL for empty lock with configured repos, got {other:?}"),
+        }
+
+        // Lock covering only one configured repo => FAIL listing the other.
+        let sha = init_git_repo(&cache.join("repos/demo-repo"));
+        write_pin_lock(&project, "demo-repo", &sha);
+        match repository_cache_status(&project, &cache) {
+            DiagnosticStatus::Fail { issues, fix } => {
+                let text = issues
+                    .iter()
+                    .map(|issue| format!("{} {}", issue.description, issue.current.as_deref().unwrap_or_default()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(text.contains("other-repo"), "missing repo not listed: {text}");
+                assert!(
+                    fix.contains("Run 'skills-bank fetch'"),
+                    "unexpected fix hint: {fix}"
+                );
+            }
+            other => panic!("expected FAIL for partially pinned config, got {other:?}"),
         }
     }
 

@@ -166,3 +166,62 @@ async fn fetch_clones_into_cache_and_writes_pins_then_updates() {
     let lock = PinLock::load(&project).unwrap();
     assert_eq!(lock.get("demo").unwrap().sha, origin_head2);
 }
+
+#[tokio::test]
+async fn full_fetch_prunes_stale_pins_but_single_repo_fetch_preserves_them() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let cache = root.path().join("cache");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let origin = root.path().join("origin");
+    std::fs::create_dir_all(origin.join("skills/demo")).unwrap();
+    run_git(&["init", "-b", "main"], &origin);
+    run_git(&["config", "user.name", "Test User"], &origin);
+    run_git(&["config", "user.email", "test@example.com"], &origin);
+    run_git(&["config", "uploadpack.allowFilter", "true"], &origin);
+    std::fs::write(
+        origin.join("skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: Demo\n---\n# Demo\n",
+    )
+    .unwrap();
+    run_git(&["add", "."], &origin);
+    run_git(&["commit", "-m", "initial"], &origin);
+    let url = format!("file://{}", origin.display());
+    let pin_lock_path = project.join(PIN_LOCK_FILE_NAME);
+
+    // Seed a stale pin for a repo removed from the manifest.
+    let mut seed = PinLock::default();
+    seed.upsert(skills_bank::components::pinlock::PinnedRepo {
+        name: "stale-repo".to_string(),
+        url: "https://example.com/stale.git".to_string(),
+        branch: None,
+        sha: "a".repeat(40),
+        partial: true,
+    })
+    .unwrap();
+    seed.save(&project).unwrap();
+
+    // Single-repo fetch (add-repo shape, prune=false by default): the
+    // stale pin for other repos must survive.
+    let fetcher = make_fetcher(&url, &cache, &pin_lock_path);
+    assert!(!fetcher.prune_stale_pins, "default must not prune");
+    fetcher.fetch(false).await.unwrap();
+    let lock = PinLock::load(&project).unwrap();
+    assert!(lock.get("demo").is_some(), "demo pin written: {lock:?}");
+    assert!(
+        lock.get("stale-repo").is_some(),
+        "single-repo fetch must not prune other pins: {lock:?}"
+    );
+
+    // Full-config fetch (prune=true): stale pin is dropped.
+    let mut fetcher = make_fetcher(&url, &cache, &pin_lock_path);
+    fetcher.prune_stale_pins = true;
+    fetcher.fetch(false).await.unwrap();
+    let lock = PinLock::load(&project).unwrap();
+    assert!(lock.get("demo").is_some(), "demo pin kept: {lock:?}");
+    assert!(
+        lock.get("stale-repo").is_none(),
+        "full fetch must prune removed repos' pins: {lock:?}"
+    );
+}

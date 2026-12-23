@@ -130,7 +130,7 @@ content
         fs::write(src.join("SKILL.md"), skill_md)?;
 
         let output = root.path().join("skills-aggregated");
-        let skills = skills_bank::components::native_pipeline::aggregate_to_output(root.path(), &output, None::<&std::collections::HashSet<String>>, false, false).await?;
+        let skills = skills_bank::components::native_pipeline::aggregate_to_output(root.path(), &output, None::<&std::collections::HashSet<String>>, &std::collections::HashSet::new(), false, false).await?;
 
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].hub, "code-quality");
@@ -165,7 +165,7 @@ content
         fs::write(src.join("SKILL.md"), skill_md)?;
 
         let output = root.path().join("skills-aggregated");
-        let skills = skills_bank::components::native_pipeline::aggregate_to_output(root.path(), &output, None::<&std::collections::HashSet<String>>, false, false).await?;
+        let skills = skills_bank::components::native_pipeline::aggregate_to_output(root.path(), &output, None::<&std::collections::HashSet<String>>, &std::collections::HashSet::new(), false, false).await?;
 
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].hub, "code-quality");
@@ -208,14 +208,14 @@ content
 
         // First run: populate cache (mock provider behaves normally)
         env::remove_var("LLM_MOCK_FAIL");
-        let skills1 = skills_bank::components::native_pipeline::aggregate_to_output(root.path(), &output, None::<&std::collections::HashSet<String>>, false, false).await?;
+        let skills1 = skills_bank::components::native_pipeline::aggregate_to_output(root.path(), &output, None::<&std::collections::HashSet<String>>, &std::collections::HashSet::new(), false, false).await?;
         assert_eq!(skills1.len(), 1);
         assert_eq!(skills1[0].hub, "code-quality");
         assert_eq!(skills1[0].sub_hub, "security");
 
         // Now simulate provider failing, but cache should be consulted and avoid provider call
         env::set_var("LLM_MOCK_FAIL", "1");
-        let skills2 = skills_bank::components::native_pipeline::aggregate_to_output(root.path(), &output, None::<&std::collections::HashSet<String>>, false, false).await?;
+        let skills2 = skills_bank::components::native_pipeline::aggregate_to_output(root.path(), &output, None::<&std::collections::HashSet<String>>, &std::collections::HashSet::new(), false, false).await?;
         assert_eq!(skills2.len(), 1);
         assert_eq!(skills2[0].hub, "code-quality");
         assert_eq!(skills2[0].sub_hub, "security");
@@ -264,6 +264,7 @@ Abstract mentioning security.
             root.path(),
             &output,
             None::<&std::collections::HashSet<String>>,
+            &std::collections::HashSet::new(),
             false,
             false,
         )
@@ -284,6 +285,7 @@ Abstract mentioning security.
             root.path(),
             &output,
             None::<&std::collections::HashSet<String>>,
+            &std::collections::HashSet::new(),
             false,
             false,
         )

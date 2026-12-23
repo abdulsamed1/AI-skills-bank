@@ -127,11 +127,12 @@ async fn run_remote_aggregate() -> (TempDir, PathBuf, PathBuf, String) {
         branch: None,
         sha: sha.clone(),
         partial: true,
-    });
+    }).unwrap();
     pins.save(root.path()).unwrap();
 
     let output = root.path().join("skills-aggregated");
-    let skills = aggregate_to_output(root.path(), &output, None, false, false)
+    let configured = std::collections::HashSet::from(["demo-repo".to_string()]);
+    let skills = aggregate_to_output(root.path(), &output, None, &configured, false, false)
         .await
         .unwrap();
     assert_eq!(skills.len(), 1);
@@ -139,6 +140,163 @@ async fn run_remote_aggregate() -> (TempDir, PathBuf, PathBuf, String) {
     assert_eq!(skills[0].commit.as_deref(), Some(sha.as_str()));
 
     (root, output, cache, sha)
+}
+
+/// Origin + blobless cache clone + sha1, without aggregating (the caller
+/// owns the env guard / pin lock / aggregate call). Returns
+/// (root, origin, cache, sha1, url).
+async fn setup_remote_project() -> (TempDir, PathBuf, PathBuf, String, String) {
+    let root = tempdir().unwrap();
+    let origin = root.path().join("origin");
+    fs::create_dir_all(origin.join("skills/demo")).unwrap();
+    run_git(&["init", "-b", "main"], &origin);
+    run_git(&["config", "user.name", "Test User"], &origin);
+    run_git(&["config", "user.email", "test@example.com"], &origin);
+    run_git(&["config", "uploadpack.allowFilter", "true"], &origin);
+    fs::write(origin.join("skills/demo/SKILL.md"), DEMO_SKILL).unwrap();
+    run_git(&["add", "."], &origin);
+    run_git(&["commit", "-m", "initial"], &origin);
+    let url = format!("file://{}", origin.display());
+
+    let cache = root.path().join("cache");
+    let repo = Repository {
+        name: "demo-repo".to_string(),
+        url: url.clone(),
+        branch: None,
+    };
+    gitcache::ensure_index_clone(&cache, &repo).await.unwrap();
+    let sha = gitcache::resolve_pin(&cache, "demo-repo").await.unwrap();
+    (root, origin, cache, sha, url)
+}
+
+fn git_stdout(args: &[&str], cwd: &Path) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to run git");
+    assert!(output.status.success(), "git {args:?} failed");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[tokio::test]
+async fn skill_lock_snapshot_reports_pin_not_stale_clone_head() {
+    let (root, origin, cache, sha1, url) = setup_remote_project().await;
+    let _guard = PipelineEnvGuard::with_cache(&cache);
+
+    // Advance origin and fetch into the cache clone: `HEAD` stays at sha1
+    // (fetch-only, --no-checkout) while the pin moves to sha2.
+    fs::create_dir_all(origin.join("skills/two")).unwrap();
+    fs::write(
+        origin.join("skills/two/SKILL.md"),
+        "---\nname: two\ndescription: Two\n---\n# Two\n",
+    )
+    .unwrap();
+    run_git(&["add", "."], &origin);
+    run_git(&["commit", "-m", "second"], &origin);
+    let sha2 = git_stdout(&["rev-parse", "HEAD"], &origin);
+    assert_ne!(sha1, sha2);
+
+    let repo = Repository {
+        name: "demo-repo".to_string(),
+        url: url.clone(),
+        branch: None,
+    };
+    gitcache::ensure_index_clone(&cache, &repo).await.unwrap();
+    let clone_dir = gitcache::index_clone_dir(&cache, "demo-repo");
+    assert_eq!(
+        git_stdout(&["rev-parse", "HEAD"], &clone_dir),
+        sha1,
+        "fetch-only cache clone HEAD must stay at the old sha"
+    );
+
+    let mut pins = PinLock::default();
+    pins.upsert(PinnedRepo {
+        name: "demo-repo".to_string(),
+        url,
+        branch: None,
+        sha: sha2.clone(),
+        partial: true,
+    })
+    .unwrap();
+    pins.save(root.path()).unwrap();
+
+    let output = root.path().join("skills-aggregated");
+    let configured = std::collections::HashSet::from(["demo-repo".to_string()]);
+    let skills = aggregate_to_output(root.path(), &output, None, &configured, false, false)
+        .await
+        .unwrap();
+    assert_eq!(skills.len(), 2, "sha2 tree has demo + two: {skills:?}");
+
+    let lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(output.join(".skill-lock.json")).unwrap())
+            .unwrap();
+    let entry = lock["src_repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e.get("name").and_then(|v| v.as_str()) == Some("demo-repo"))
+        .expect("demo-repo snapshot entry");
+    let git = entry.get("git").expect("git info");
+    assert_eq!(git.get("head").and_then(|v| v.as_str()), Some(sha2.as_str()));
+    assert_eq!(git.get("sha").and_then(|v| v.as_str()), Some(sha2.as_str()));
+    assert!(git.get("porcelain").is_none(), "no porcelain for cache clones: {git}");
+}
+
+#[tokio::test]
+async fn aggregate_intersects_pins_with_configured_repos() {
+    let (root, _origin, cache, sha, url) = setup_remote_project().await;
+    let _guard = PipelineEnvGuard::with_cache(&cache);
+
+    // Stale pin for a repo removed from config: enumeration would fail
+    // systemically on its bogus sha if it were not intersected away.
+    let mut pins = PinLock::default();
+    pins.upsert(PinnedRepo {
+        name: "demo-repo".to_string(),
+        url: url.clone(),
+        branch: None,
+        sha: sha.clone(),
+        partial: true,
+    })
+    .unwrap();
+    pins.upsert(PinnedRepo {
+        name: "stale-repo".to_string(),
+        url,
+        branch: None,
+        sha: "0".repeat(40),
+        partial: true,
+    })
+    .unwrap();
+    pins.save(root.path()).unwrap();
+
+    let output = root.path().join("skills-aggregated");
+    let configured = std::collections::HashSet::from(["demo-repo".to_string()]);
+    let skills = aggregate_to_output(root.path(), &output, None, &configured, false, false)
+        .await
+        .unwrap();
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].name, "demo");
+}
+
+#[tokio::test]
+async fn missing_lock_with_configured_repos_is_fetch_error() {
+    let _guard = PipelineEnvGuard::lock_only();
+    let root = tempdir().unwrap();
+    let src = root.path().join("src/demo");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("SKILL.md"), DEMO_SKILL).unwrap();
+    assert!(!root.path().join(".skills-bank.lock.json").exists());
+
+    let output = root.path().join("skills-aggregated");
+    let configured = std::collections::HashSet::from(["demo-repo".to_string()]);
+    let result =
+        aggregate_to_output(root.path(), &output, None, &configured, false, false).await;
+    let err = result.expect_err("missing lock + configured repos must fail, not degrade to src-only");
+    let msg = err.to_string();
+    assert!(msg.contains("No pin lock found"), "clear fetch error expected: {msg}");
+    assert!(msg.contains("skills-bank fetch"), "fetch hint expected: {msg}");
+    assert!(!output.exists(), "no output may be published on this error");
 }
 
 #[tokio::test]
@@ -246,6 +404,37 @@ async fn routing_csv_has_url_and_commit_columns() {
 }
 
 #[tokio::test]
+async fn skill_lock_snapshot_uses_pin_and_omits_porcelain_for_remote() {
+    let (_root, output, _cache, sha) = run_remote_aggregate().await;
+
+    let lock: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(output.join(".skill-lock.json")).unwrap()).unwrap();
+    let repos = lock
+        .get("src_repositories")
+        .and_then(|v| v.as_array())
+        .expect("src_repositories array");
+    let entry = repos
+        .iter()
+        .find(|e| e.get("name").and_then(|v| v.as_str()) == Some("demo-repo"))
+        .expect("demo-repo entry in .skill-lock.json snapshot");
+    let git = entry.get("git").expect("git info for remote repo");
+    assert_eq!(
+        git.get("head").and_then(|v| v.as_str()),
+        Some(sha.as_str()),
+        "snapshot head must be the pin sha: {git}"
+    );
+    assert_eq!(
+        git.get("sha").and_then(|v| v.as_str()),
+        Some(sha.as_str()),
+        "snapshot sha must be the pin sha: {git}"
+    );
+    assert!(
+        git.get("porcelain").is_none(),
+        "cache clones must not report porcelain (no-checkout lists every file deleted): {git}"
+    );
+}
+
+#[tokio::test]
 async fn skill_symlink_points_into_cache_materialized_dir() {
     let (_root, output, _cache, sha) = run_remote_aggregate().await;
 
@@ -290,7 +479,8 @@ body
     fs::write(src.join("SKILL.md"), skill_md)?;
 
     let output = root.path().join("skills-aggregated");
-    let skills = aggregate_to_output(root.path(), &output, None, true, false).await?;
+    let configured = std::collections::HashSet::<String>::new();
+    let skills = aggregate_to_output(root.path(), &output, None, &configured, true, false).await?;
 
     assert_eq!(skills.len(), 1);
     assert!(output.join("subhub-index.json").exists());
@@ -393,7 +583,8 @@ async fn failed_aggregate_keeps_previous_output() {
 
     let result = {
         let _guard = PipelineEnvGuard::with_cache(&cache);
-        aggregate_to_output(root.path(), &output, None, false, false).await
+        let configured = std::collections::HashSet::from(["demo-repo".to_string()]);
+        aggregate_to_output(root.path(), &output, None, &configured, false, false).await
     };
     assert!(result.is_err(), "bogus-sha aggregate must fail: {result:?}");
     assert_eq!(

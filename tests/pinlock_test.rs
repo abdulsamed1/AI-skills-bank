@@ -9,7 +9,7 @@ fn pinlock_roundtrip_and_missing_error() {
     assert!(PinLock::load(dir.path()).is_err());
     let mut lock = PinLock::default();
     lock.upsert(PinnedRepo { name: "demo".into(), url: "https://github.com/a/demo.git".into(),
-        branch: None, sha: "abc123".into(), partial: true });
+        branch: None, sha: "abc123".into(), partial: true }).unwrap();
     lock.save(dir.path()).unwrap();
     let loaded = PinLock::load(dir.path()).unwrap();
     assert_eq!(loaded.get("demo").unwrap().sha, "abc123");
@@ -26,6 +26,31 @@ fn pinlock_corrupt_file_is_config_error() {
         }
         other => panic!("expected ConfigError, got {other:?}"),
     }
+}
+
+#[test]
+fn pinlock_rejects_traversal_repo_names() {
+    let dir = tempfile::tempdir().unwrap();
+    // Tampered lock file with a traversal key must fail to load.
+    std::fs::write(
+        dir.path().join(PIN_LOCK_FILE_NAME),
+        r#"{"version":1,"repos":{"../x":{"name":"../x","url":"https://example.com/x.git","branch":null,"sha":"abc123","partial":true}}}"#,
+    )
+    .unwrap();
+    assert!(PinLock::load(dir.path()).is_err());
+
+    // Upsert of a traversal name is rejected and not inserted.
+    let mut lock = PinLock::default();
+    assert!(lock
+        .upsert(PinnedRepo {
+            name: "../x".into(),
+            url: "https://example.com/x.git".into(),
+            branch: None,
+            sha: "abc123".into(),
+            partial: true,
+        })
+        .is_err());
+    assert!(lock.get("../x").is_none());
 }
 
 #[test]

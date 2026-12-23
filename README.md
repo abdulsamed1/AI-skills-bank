@@ -145,7 +145,7 @@ Repositories are no longer cloned into a project-local `lib/` directory. `fetch`
 ./target/release/skills-bank aggregate
 ```
 
-`fetch` creates blobless index clones under `<cache>/repos/<name>` (full clone fallback when the server refuses filters) and writes the pin lock. `aggregate` enumerates the pinned trees, reads `SKILL.md` blobs on demand, and emits 5-column routing rows (`skill_id,description,src_path,src_url,commit`): remote rows use a cache-relative `materialized/<repo>@<sha>/...` `src_path` plus the pinned `commit` (and a raw `src_url` for GitHub origins), while local `src/` skills keep repo-relative paths.
+`fetch` creates blobless index clones under `<cache>/repos/<name>` (full clone fallback when the server refuses filters) and writes the pin lock. `aggregate` enumerates the pinned trees, reads `SKILL.md` blobs on demand, and emits 5-column routing rows (`skill_id,description,src_path,src_url,commit`): remote rows use a cache-relative `materialized/<repo>@<sha>/...` `src_path` plus the pinned `commit` (and a raw `src_url` for GitHub origins), while local `src/` skills keep repo-relative paths. `src_url` is best-effort (private repos may 404 for the agent); `materialize` is the authoritative resolver.
 
 Generated skill symlinks point into the cache's `materialized/` directory, which does not exist until the skill is downloaded on demand — so links dangle by design right after `aggregate`. Materialize a skill (works from any directory given a routing file, e.g. a synced copy of `skills-aggregated/`):
 

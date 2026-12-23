@@ -1,5 +1,5 @@
 use crate::components::gitcache;
-use crate::components::manifest::{RepoManifest, Repository};
+use crate::components::manifest::{validate_repo_name, RepoManifest, Repository};
 use crate::components::pinlock::{PinLock, PinnedRepo, PIN_LOCK_FILE_NAME};
 use crate::components::CommandResult;
 use crate::error::SkillManageError;
@@ -16,6 +16,12 @@ pub struct Fetcher {
     pub progress: Arc<ProgressManager>,
     pub cache_dir: PathBuf,
     pub pin_lock_path: Option<PathBuf>,
+    /// Prune pin-lock entries whose names are not in this fetch's
+    /// manifest. Only safe (and only enabled by `main`) for FULL fetches
+    /// driven by the complete `config.json` manifest: the `add-repo`
+    /// single-repo manifest path must leave other repos' pins untouched,
+    /// so it keeps this `false` (the default).
+    pub prune_stale_pins: bool,
 }
 
 impl Fetcher {
@@ -25,6 +31,7 @@ impl Fetcher {
             progress,
             cache_dir: skills_bank_cache_dir(),
             pin_lock_path: None,
+            prune_stale_pins: false,
         }
     }
 
@@ -34,6 +41,7 @@ impl Fetcher {
             progress,
             cache_dir: skills_bank_cache_dir(),
             pin_lock_path: None,
+            prune_stale_pins: false,
         }
     }
 
@@ -47,6 +55,7 @@ impl Fetcher {
             progress,
             cache_dir,
             pin_lock_path,
+            prune_stale_pins: false,
         }
     }
 
@@ -169,7 +178,17 @@ impl Fetcher {
         let manifest = self.manifest.as_ref().ok_or_else(|| {
             SkillManageError::ConfigError("No manifest loaded for fetcher".to_string())
         })?;
+        // Ingestion guard: manifests built in-memory (e.g. from
+        // `config.json` via `prepare_manifest`) bypass `RepoManifest::load`,
+        // so validate names here before any repo name reaches a cache path
+        // or the destructive clone-cleanup in `gitcache`. Only names are
+        // checked: duplicate entries are still deduped below, as before.
+        for repo in &manifest.repositories {
+            validate_repo_name(&repo.name)?;
+        }
         let repositories = Self::dedupe_manifest_repositories(manifest);
+        let manifest_repo_names: HashSet<String> =
+            repositories.iter().map(|r| r.name.clone()).collect();
 
         // Snapshot of any existing pins, used both to decide cloned vs.
         // updated and as the base lock the new pins are upserted into.
@@ -326,8 +345,17 @@ impl Fetcher {
         // Write pins at the end (skipped on dry_run / without a lock path).
         if !dry_run && self.pin_lock_path.is_some() {
             let mut lock = (*existing_lock).clone().unwrap_or_default();
+            if self.prune_stale_pins {
+                // FULL fetch only (see `prune_stale_pins`): drop pins for
+                // repos removed from the manifest so they do not aggregate
+                // forever. Pins for repos still in the manifest are kept
+                // even if this run's fetch of them failed. Single-repo
+                // `add-repo` fetches never prune.
+                lock.repos
+                    .retain(|name, _| manifest_repo_names.contains(name));
+            }
             for pinned_repo in pinned.lock().expect("pinned mutex not poisoned").iter() {
-                lock.upsert(pinned_repo.clone());
+                lock.upsert(pinned_repo.clone())?;
             }
             self.save_pin_lock(&lock)?;
         }

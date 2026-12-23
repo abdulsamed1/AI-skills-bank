@@ -1,7 +1,8 @@
 use crate::components::gitcache::{
     ensure_index_clone, ensure_pin_objects, index_clone_dir, materialized_dir,
+    normalize_rel_dir_checked,
 };
-use crate::components::manifest::Repository;
+use crate::components::manifest::{validate_repo_name, Repository};
 use crate::components::native_pipeline::publish_output_dir;
 use crate::error::SkillManageError;
 use std::io::Write;
@@ -55,19 +56,6 @@ where
     build_runtime()?.block_on(fut)
 }
 
-fn normalize_rel_dir(skill_rel_dir: &str) -> String {
-    let mut rel = skill_rel_dir.trim().replace('\\', "/");
-    while let Some(stripped) = rel.strip_prefix("./") {
-        rel = stripped.to_string();
-    }
-    let rel = rel.trim_matches('/').trim_end_matches('/');
-    if rel == "." {
-        String::new()
-    } else {
-        rel.to_string()
-    }
-}
-
 fn remove_path_best_effort(path: &Path) {
     match std::fs::symlink_metadata(path) {
         Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
@@ -117,7 +105,12 @@ pub fn materialize_skill(
             "materialize requires a non-empty repo name and sha (got repo={repo_name:?}, sha={sha:?})"
         )));
     }
-    let rel = normalize_rel_dir(skill_rel_dir);
+    validate_repo_name(repo_name).map_err(|_| {
+        SkillManageError::ConfigError(format!(
+            "invalid repository name '{repo_name}': must be a single path segment (no '/', '\\', '.' or '..')"
+        ))
+    })?;
+    let rel = normalize_rel_dir_checked(skill_rel_dir)?;
     let dest = materialized_dir(cache_dir, repo_name, sha, &rel);
 
     if dest.join("SKILL.md").exists() {
@@ -356,6 +349,19 @@ fn parse_materialized_src_path(src_path: &str) -> Result<(String, String, String
             "materialized src_path segment is not '<repo>@<sha>': {src_path}"
         )));
     }
+    // Ingestion guard: a crafted routing row (`materialized/..@<sha>/…`)
+    // must not resolve to the cache dir itself and reach destructive
+    // cleanup/bootstrap paths below.
+    validate_repo_name(repo).map_err(|_| {
+        SkillManageError::ConfigError(format!(
+            "invalid repository name '{repo}' in materialized src_path: {src_path}"
+        ))
+    })?;
+    if sha == "." || sha == ".." || sha.contains('/') || sha.contains('\\') {
+        return Err(SkillManageError::ConfigError(format!(
+            "invalid commit '{sha}' in materialized src_path: {src_path}"
+        )));
+    }
     let remainder = split.next().unwrap_or("");
     let rel_dir = match remainder.strip_suffix("/SKILL.md") {
         Some(dir) => dir.to_string(),
@@ -365,6 +371,12 @@ fn parse_materialized_src_path(src_path: &str) -> Result<(String, String, String
             .map(|(dir, _)| dir.to_string())
             .unwrap_or_else(|| remainder.to_string()),
     };
+    // Reject `..` components in the skill-relative dir as well.
+    normalize_rel_dir_checked(&rel_dir).map_err(|_| {
+        SkillManageError::ConfigError(format!(
+            "invalid skill directory '{rel_dir}' in materialized src_path: {src_path}"
+        ))
+    })?;
     Ok((repo.to_string(), sha.to_string(), rel_dir))
 }
 

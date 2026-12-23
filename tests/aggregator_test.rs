@@ -198,7 +198,7 @@ async fn aggregate_from_pins_matches_working_tree_parse() {
         branch: None,
         sha: sha.clone(),
         partial: true,
-    });
+    }).unwrap();
 
     let agg = make_aggregator();
     let result = agg.aggregate_from_pins(&cache, &pins).await.unwrap();
@@ -218,6 +218,62 @@ async fn aggregate_from_pins_matches_working_tree_parse() {
     assert_eq!(
         skills[0].rel_path.as_deref(),
         Some("skills/demo/SKILL.md")
+    );
+}
+
+#[tokio::test]
+async fn src_url_emitted_only_for_partial_pins() {
+    let _guard = GitEnvGuard::lock_only();
+    let root = tempdir().unwrap();
+    let (_origin, url) = make_origin_repo(root.path());
+    let cache = root.path().join("cache");
+    let repo = Repository {
+        name: "demo-repo".to_string(),
+        url: url.clone(),
+        branch: None,
+    };
+    gitcache::ensure_index_clone(&cache, &repo).await.unwrap();
+    let sha = gitcache::resolve_pin(&cache, "demo-repo").await.unwrap();
+    let github_url = "https://github.com/Owner/DemoRepo.git".to_string();
+
+    let agg = make_aggregator();
+
+    // partial=false (full-clone fallback): no src_url, even for GitHub origins.
+    let mut pins = PinLock::default();
+    pins.upsert(PinnedRepo {
+        name: "demo-repo".to_string(),
+        url: github_url.clone(),
+        branch: None,
+        sha: sha.clone(),
+        partial: false,
+    }).unwrap();
+    let result = agg.aggregate_from_pins(&cache, &pins).await.unwrap();
+    let CommandResult::Aggregate { skills } = result else {
+        panic!("expected Aggregate result");
+    };
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].src_url, None, "partial=false must not emit src_url");
+
+    // partial=true: pinned raw URL is emitted.
+    let mut pins = PinLock::default();
+    pins.upsert(PinnedRepo {
+        name: "demo-repo".to_string(),
+        url: github_url,
+        branch: None,
+        sha: sha.clone(),
+        partial: true,
+    }).unwrap();
+    let result = agg.aggregate_from_pins(&cache, &pins).await.unwrap();
+    let CommandResult::Aggregate { skills } = result else {
+        panic!("expected Aggregate result");
+    };
+    assert_eq!(
+        skills[0].src_url.as_deref(),
+        Some(format!(
+            "https://raw.githubusercontent.com/Owner/DemoRepo/{}/skills/demo/SKILL.md",
+            sha
+        ))
+        .as_deref()
     );
 }
 
@@ -244,7 +300,7 @@ async fn systemic_pin_failure_aborts() {
         branch: None,
         sha: "0".repeat(40),
         partial: true,
-    });
+    }).unwrap();
 
     let agg = make_aggregator();
     assert!(agg.aggregate_from_pins(&cache, &pins).await.is_err());
@@ -272,7 +328,7 @@ async fn stream_fatal_blob_error_aborts_aggregation() {
         branch: None,
         sha: sha.clone(),
         partial: true,
-    });
+    }).unwrap();
 
     // Install a fake `git` whose `cat-file --batch` emits a malformed
     // header (stream-fatal framing error) while every other git call
