@@ -160,7 +160,7 @@ These are original requirements, not a current feature checklist.
 
 ### Repository Management
 * **FR1:** Read a local manifest file (for example, `config.json`) containing remote repository URLs.
-* **FR2:** Shallow-clone remote repositories into a local `lib/` directory.
+* **FR2:** Clone remote repositories into a local cache directory (originally a project-local `lib/`; now the shared skills-bank cache).
 * **FR3:** Detect repositories that have already been downloaded.
 * **FR4:** Update previously downloaded repositories.
 

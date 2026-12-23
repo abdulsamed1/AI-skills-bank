@@ -6,7 +6,7 @@ description: |
 
 # Skills Bank — Agent Guardrail
 
-> **DO NOT scan `lib/` (2.1G, 10k SKILL.md, 122 repos). It is raw clone cache, not curated.**
+> **Legacy note:** a project-local `lib/` may exist from older versions. It is no longer used by fetch/aggregate (repositories live in the shared cache). Do not scan it, and delete it manually once a fresh aggregate succeeds.
 
 ## Canonical Discovery (3 hops, not 122)
 
@@ -20,8 +20,8 @@ When synced, hubs are also available via `skill` tool as 4 entries (business, co
 
 ## Anti-Patterns
 
-- NEVER `Glob **/SKILL.md` on repo root (hits `lib/` → 212k tokens)
-- NEVER read `lib/SKILL.md` (deleted router, was 122 repos)
+- NEVER `Glob **/SKILL.md` on repo root (hits a legacy `lib/` if present → 212k tokens)
+- NEVER read `lib/SKILL.md` (legacy router, was 122 repos)
 - ALWAYS use `skills-aggregated/` routers + `src_path` source-of-truth
 
 <!-- code-review-graph MCP tools -->

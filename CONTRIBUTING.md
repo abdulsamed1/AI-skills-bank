@@ -27,7 +27,7 @@ The Rust executable is produced at `target/release/skills-bank` when the release
 
 ## Repository guardrails
 
-1. **Do not scan `lib/` casually.** It is the raw clone cache and can contain a very large number of files. Never run repository-wide recursive globs such as `**/SKILL.md` from the repository root. For curated discovery, follow the generated `skills-aggregated/AGENTS.md` → hub `SKILL.md` → sub-hub `routing.csv` path.
+1. **Do not scan a legacy `lib/` casually.** Older checkouts may still contain a project-local `lib/` clone cache with a very large number of files; it is no longer read by fetch/aggregate (repositories live in the shared skills-bank cache). Never run repository-wide recursive globs such as `**/SKILL.md` from the repository root. For curated discovery, follow the generated `skills-aggregated/AGENTS.md` → hub `SKILL.md` → sub-hub `routing.csv` path.
 2. **Understand filesystem semantics before changing sync.** The helpers in `src/utils/atomicity.rs` provide temporary-file writes, link creation, and staged directory merge-copy. They include direct-write fallbacks, and directory sync merges rather than replacing the destination tree. Do not describe the whole pipeline or all sync targets as one atomic transaction.
 3. **Preserve existing user data.** Review the behavior of `create_link_atomic` versus `create_link_atomic_force` before changing destination handling. The force variant can move an existing real directory to a timestamped backup before creating a link.
 4. **Use structured errors.** Prefer the project's domain errors for component-level failures and contextual errors at CLI boundaries. Avoid adding unchecked `unwrap()` calls to production paths.

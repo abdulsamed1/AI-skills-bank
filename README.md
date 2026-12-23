@@ -62,7 +62,7 @@ The number of collected and retained skills depends on the repositories configur
 ### Aggregation & Deduplication
 - **Parallel Fetch**: Blobless-clones repositories into the shared cache (`repos/<name>`) with up to four fetch tasks running concurrently, and pins each HEAD SHA in `.skills-bank.lock.json`.
 - **Smart Deduplication**: Removes exact case-insensitive name/description duplicates; an additional LLM semantic-deduplication pass evaluates candidate pairs selected by token overlap.
-- **Incremental Updates**: Checks for remote updates with `git fetch --depth 1` and compares `HEAD` with `FETCH_HEAD` before pulling an updated repository.
+- **Incremental Updates**: Checks for remote updates with `git fetch --depth 1` in the shared cache and moves the pinned SHA in `.skills-bank.lock.json` when the remote advanced.
 - **Legacy Migration**: Provides an explicit `cleanup-legacy` command for cleaning legacy repository directories.
 
 ### Classification & Routing
@@ -232,7 +232,7 @@ flowchart TD
     Config["config.json<br/>repository list and sync targets"]
     Env[".env<br/>LLM provider settings and credentials"]
 
-    Fetch["fetch<br/>clone or update repositories"]
+    Fetch["fetch<br/>blobless clone/update in shared cache"]
     Cache["shared cache<br/>repos/ index clones + materialized/"]
     Scan["Aggregator<br/>scan pinned cache trees and src/ for SKILL.md"]
     Parse["Parse metadata<br/>apply keyword rules and policy exclusions"]

@@ -8,7 +8,7 @@ This document describes the classification behavior implemented by the current S
 
 The current flow is implemented across `src/components/aggregator/mod.rs`, `src/components/aggregator/rules.rs`, and `src/components/native_pipeline.rs`.
 
-1. **Discover and parse skills.** The aggregator scans `src/` and `lib/` for `SKILL.md` files. It parses YAML frontmatter when possible and has fallback extraction for missing or malformed frontmatter. The classification text includes the skill name, description, triggers (or tags), and source path.
+1. **Discover and parse skills.** The aggregator enumerates the pinned repository trees in the shared skills-bank cache and scans local `src/` for `SKILL.md` files. It parses YAML frontmatter when possible and has fallback extraction for missing or malformed frontmatter. The classification text includes the skill name, description, triggers (or tags), and source path.
 2. **Apply deterministic rules.** Keyword rules, path/repository signals, explicit frontmatter assignments, and special overrides assign an initial hub, sub-hub, and routing score.
 3. **Remove exact duplicates.** The aggregator keeps the first occurrence of each case-insensitive skill name and each non-empty, trimmed, case-insensitive description. This is exact-string deduplication, not Levenshtein or fuzzy matching.
 4. **Optionally check semantic duplicates.** When the LLM classification path is enabled, the semantic deduplication pass compares bounded candidate pairs before classification. Candidates must share a hub and sub-hub and meet the token-overlap floor. An LLM verdict removes a later skill only when it says `duplicate=true` and its probability reaches the configured threshold. Unclear or failed verdicts keep both skills.
